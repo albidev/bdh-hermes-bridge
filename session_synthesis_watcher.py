@@ -114,6 +114,27 @@ def _min_turns() -> int:
 _PROFILE_SERVED_SOURCES = ("tui", "mission-control", "desktop")
 
 
+def _surface_sql(db: sqlite3.Connection) -> str:
+    """One trusted-surface expression for preflight, discovery and routing.
+
+    Modern Hermes stores several surfaces as 'local'. Never promote local
+    alone, or let a created_source relabel a room, cron or other producer.
+    Old DBs and unmigrated rows still carry the surface in source.
+    """
+    if not any(row[1] == "created_source" for row in db.execute("PRAGMA table_info(sessions)")):
+        return "source"
+    return """CASE
+        WHEN source = 'local' THEN created_source
+        WHEN source = 'gui' AND created_source = 'desktop' THEN 'desktop'
+        WHEN created_source IS NULL OR created_source = '' OR created_source = source THEN source
+        ELSE NULL END"""
+
+
+def _open_sessions_sql(db: sqlite3.Connection) -> str:
+    placeholders = ",".join("?" for _ in _PROFILE_SERVED_SOURCES)
+    return f"ended_at IS NULL AND ({_surface_sql(db)}) IN ({placeholders})"
+
+
 class TranscriptIdleWatcher:
     def __init__(
         self,
@@ -223,10 +244,8 @@ class TranscriptIdleWatcher:
                     }
                     if not expected.issubset(columns):
                         return {"name": name, "status": "invalid_or_unreadable", "open_sessions": None}
-                placeholders = ",".join("?" for _ in _PROFILE_SERVED_SOURCES)
                 row = db.execute(
-                    "SELECT COUNT(*) FROM sessions WHERE ended_at IS NULL "
-                    f"AND source IN ({placeholders})",
+                    f"SELECT COUNT(*) FROM sessions WHERE {_open_sessions_sql(db)}",
                     _PROFILE_SERVED_SOURCES,
                 ).fetchone()
                 return {
@@ -317,6 +336,24 @@ class TranscriptIdleWatcher:
             "errors": errors,
         }
 
+    def recent_default_sessions(self) -> dict[str, bool]:
+        """Default DB metadata only: recent, quiet, completed exchanges → closed?"""
+        now = time.time()
+        with closing(self._db()) as db:
+            marks = ",".join("?" for _ in _PROFILE_SERVED_SOURCES)
+            rows = db.execute(f"""
+                SELECT id, ended_at IS NOT NULL FROM sessions AS s
+                WHERE profile_name = 'default' AND ({_surface_sql(db)}) IN ({marks})
+                  AND last_activity_at BETWEEN ? AND ?
+                  AND (ended_at IS NULL OR ended_at <= ?)
+                  AND EXISTS (SELECT 1 FROM messages AS u
+                              WHERE u.session_id = s.id AND u.role='user' AND u.active=1
+                              AND EXISTS (SELECT 1 FROM messages AS a WHERE a.session_id=s.id
+                                          AND a.id>u.id AND a.role='assistant' AND a.active=1
+                                          AND a.finish_reason='stop'))
+                """, (*_PROFILE_SERVED_SOURCES, now - 7 * 86400, now - 600, now - 600))
+            return {str(sid): bool(closed) for sid, closed in rows}
+
     def session_activity(self) -> dict[str, float | None]:
         activity: dict[str, float | None] = {}
         for db_path in self.all_db_paths():
@@ -328,8 +365,7 @@ class TranscriptIdleWatcher:
                 with closing(self._db(db_path)) as db:
                     rows = db.execute(
                         "SELECT id, last_activity_at FROM sessions "
-                        "WHERE ended_at IS NULL AND source IN "
-                        f"({','.join('?' * len(_PROFILE_SERVED_SOURCES))})",
+                        f"WHERE {_open_sessions_sql(db)}",
                         _PROFILE_SERVED_SOURCES,
                     ).fetchall()
             except (OSError, sqlite3.Error) as exc:
@@ -354,57 +390,24 @@ class TranscriptIdleWatcher:
 
     @staticmethod
     def _locate_session(session_id: str, db_paths: list[Path]) -> tuple[Path | None, str | None, str | None]:
-        """Return (database, serving profile, source) for a persisted session."""
+        """Return an owner only if the session ID is unambiguous across DBs."""
+        found = (None, None, None)
         for db_path in db_paths:
             try:
                 with closing(sqlite3.connect(
                     f"file:{db_path}?mode=ro", uri=True, timeout=1.0,
                 )) as db:
                     row = db.execute(
-                        "SELECT profile_name, source FROM sessions WHERE id = ?",
+                        f"SELECT profile_name, {_surface_sql(db)} FROM sessions WHERE id = ?",
                         (session_id,),
                     ).fetchone()
             except sqlite3.Error:
                 continue
             if row is not None:
-                return db_path, (str(row[0]).strip() if row[0] else None), str(row[1] or "")
-        return None, None, None
-
-    @classmethod
-    def _resolve_recovery_vault(
-        cls,
-        turns: list[dict[str, Any]],
-        *,
-        session_id: str | None = None,
-        db_paths: list[Path] | None = None,
-    ) -> str | None:
-        """Authorise a synthesis vault from actors, never from prose.
-
-        Two actor signals are read. The *addressed* actor is the ``@handle``
-        tokens the user typed: they name who was asked to do the work, which is
-        independent of the profile that served the run. The *serving* profile is
-        the fallback. Neither inspects the transcript prose, so a session that
-        merely talks about a client cannot be routed into that client's vault.
-        """
-        db_path, profile_name, source = (None, None, None)
-        if session_id and db_paths:
-            db_path, profile_name, source = cls._locate_session(session_id, db_paths)
-        mentions = cls._mentions_from_turns(turns)
-        return resolve_synthesis_vault(
-            session_profile=profile_name,
-            session_mentions=mentions,
-            trusted_default_session=bool(
-                db_paths and db_path == db_paths[0]
-                and profile_name == "default"
-                and source in _PROFILE_SERVED_SOURCES
-            ),
-            policy=load_policy(),
-        )
-
-    @staticmethod
-    def _mentions_from_turns(turns: list[dict[str, Any]]) -> list[str]:
-        """Collect ``@handle`` tokens addressed in the session's user messages."""
-        return extract_mentions(*[t.get("user") for t in turns])
+                if found[0] is not None:
+                    return None, None, None
+                found = (db_path, (str(row[0]).strip() if row[0] else None), str(row[1] or ""))
+        return found
 
     def rebuild_turns(self, session_id: str) -> list[dict[str, Any]]:
         """Reconstruct one turn per user message; tool/system rows are dropped.
@@ -427,10 +430,20 @@ class TranscriptIdleWatcher:
         line. ``finish_reason == "length"`` still marks a truncated response and
         is skipped.
         """
-        db_path, _, _ = self._locate_session(session_id, self.all_db_paths())
-        target_db = db_path or self.db_path
+        target_db, _, _ = self._locate_session(session_id, self.all_db_paths())
+        if target_db is None:
+            return []
         try:
             with closing(self._db(target_db)) as db:
+                # Bind profile, source and all actor evidence to one snapshot.
+                db.execute("BEGIN")
+                owner = db.execute(
+                    f"SELECT profile_name, {_surface_sql(db)} FROM sessions WHERE id=?",
+                    (session_id,),
+                ).fetchone()
+                if not owner:
+                    return []
+                profile, surface = owner
                 rows = db.execute(
                     "SELECT role, content, finish_reason FROM messages "
                     "WHERE session_id = ? AND active = 1 "
@@ -472,9 +485,15 @@ class TranscriptIdleWatcher:
                     parts.append(text)
         _flush()
 
-        vault_id = self._resolve_recovery_vault(
-            turns, session_id=session_id, db_paths=self.all_db_paths(),
-        )
+        # Actor evidence is never truncated to the transcript budget, and
+        # includes user rows without a completed response.
+        mentions = extract_mentions(*(self._text(text) for role, text, _ in rows if role == "user"))
+        vault_id = resolve_synthesis_vault(
+            session_profile=profile, session_mentions=mentions,
+            trusted_default_session=(target_db == self.db_path and profile == "default"
+                                     and surface in _PROFILE_SERVED_SOURCES),
+            policy=load_policy(),
+        ) if surface in _PROFILE_SERVED_SOURCES else None
         if vault_id:
             for turn in turns:
                 turn["vault_id"] = vault_id
@@ -601,18 +620,32 @@ class TranscriptIdleWatcher:
                 f"sha={(digest or '')[:12]}"
             )
             return
+        owner, _, _ = self._locate_session(session_id, self.all_db_paths())
+        if owner is None:
+            return
+
+        def check_live():
+            # A session may have changed, moved or closed while waiting for
+            # another producer. Check under the owner's shared attempt lock.
+            if (self._locate_session(session_id, self.all_db_paths())[0] != owner
+                    or self.rebuild_turns(session_id) != turns):
+                raise ValueError("stale session snapshot")
+            with closing(self._db(owner)) as db:
+                if not db.execute(f"SELECT 1 FROM sessions WHERE id=? AND {_open_sessions_sql(db)}",
+                                  (session_id, *_PROFILE_SERVED_SOURCES)).fetchone():
+                    raise ValueError("session is no longer open")
+
         with bridge._bdh_state_lock:
             bridge._session_buffers[session_id] = turns
 
-        # Record only after BDH accepted: a digest written on a failed POST would
-        # drop that transcript permanently, whereas a repeat in the dispatch
-        # window is harmless (the synthesis id is deterministic over the content).
+        # Record success only after confirmation, not on reservation.
         def _record(sha: str) -> None:
             if self.ledger is not None:
                 self.ledger.record(session_id, sha=sha)
 
         bridge._flush_session_synthesis(
             session_id, final=False, wait=True, on_success=_record,
+            claim_home=owner.parent, live_guard=check_live,
         )
 
     def scan_once(self, *, now: float | None = None) -> int:
@@ -664,6 +697,12 @@ def _configure_logging() -> None:
 def main(argv: list[str] | None = None) -> int:
     _configure_logging()
     parser = argparse.ArgumentParser()
+    coverage = parser.add_mutually_exclusive_group()
+    coverage.add_argument("--check-coverage", action="store_true",
+                          help="read-only seven-day default session audit watchdog")
+    coverage.add_argument("--plan-closed", metavar="ID", help="inspect one unaudited closed Core session")
+    coverage.add_argument("--submit-closed", metavar="ID", help="recover only the reviewed closed session")
+    parser.add_argument("--expect-sha256", help="required digest printed by --plan-closed")
     parser.add_argument("--db-path", default="")
     parser.add_argument("--state-path", default="")
     parser.add_argument("--threshold", type=float, default=300.0)
@@ -708,6 +747,19 @@ def main(argv: list[str] | None = None) -> int:
     home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
     db_path = args.db_path or home / "state.db"
     state_path = args.state_path or home / "bdh-session-synthesis-watcher.json"
+
+    if any(v is not None for v in (args.plan_closed, args.submit_closed, args.expect_sha256)) or args.check_coverage:
+        if (args.check or args.dry_run or args.once or args.backlog_once or args.recover_session_id
+                or args.db_path or args.state_path or args.expect_vault_id
+                or args.check_actor_handle or args.check_default_core
+                or (args.submit_closed is not None) != (args.expect_sha256 is not None)
+                or (not args.check_coverage and not (args.plan_closed or args.submit_closed))):
+            parser.error("use one coverage mode alone; submission requires --expect-sha256")
+        from session_coverage import run_coverage
+
+        watcher = TranscriptIdleWatcher(db_path=db_path, state_path=state_path, backlog_limit=0)
+        return run_coverage(watcher, _default_ledger_path(home, args.ledger_path),
+                            args.plan_closed or args.submit_closed, args.expect_sha256)
 
     if args.check:
         if not (args.check_actor_handle or args.check_default_core):

@@ -107,7 +107,7 @@ try:
     # Hermes loads standalone plugins as packages; use package-relative imports
     # so sibling modules resolve regardless of the loader's sys.path.
     from .session_idle import SessionIdleWatcher
-    from .session_buffer import DurableSessionBuffer
+    from .session_buffer import DurableSessionBuffer, SessionAttempts
 except ImportError:
     # Some standalone loaders execute ``__init__.py`` as a plain module rather
     # than a package. Add this plugin's directory before using direct imports so
@@ -116,7 +116,7 @@ except ImportError:
     if _plugin_dir not in sys.path:
         sys.path.insert(0, _plugin_dir)
     from session_idle import SessionIdleWatcher
-    from session_buffer import DurableSessionBuffer
+    from session_buffer import DurableSessionBuffer, SessionAttempts
 
 logger = logging.getLogger("bdh-bridge")
 
@@ -209,6 +209,7 @@ _BDH_PER_TURN_MAX_INFLIGHT = _bounded_int(
 )
 _turn_states = {}
 _session_buffers = {}  # session_id -> list of {"user": ..., "assistant": ...}
+_unsaved_turns = {}  # bounded per-session tail awaiting a successful local append
 _flushed_sessions = set()  # session_ids already flushed — never double-flush
 _session_pending_writes = {}  # session_id -> number of in-flight per-turn writes
 _session_finalize_requested = set()  # sessions waiting for pending writes to settle
@@ -262,7 +263,7 @@ def _start_session_idle_watcher() -> None:
             "BDH_SESSION_SYNTH_BUFFER_FILE",
             str(home / "bdh-session-synthesis-buffer.json"),
         ))
-        _session_buffer_store = DurableSessionBuffer(buffer_path)
+        _session_buffer_store = DurableSessionBuffer(buffer_path, home=home)
         recovered = _session_buffer_store.all_sessions()
         with _bdh_state_lock:
             for session_id, turns in recovered.items():
@@ -1074,6 +1075,7 @@ def _remember_turn_state(kwargs, user_message):
             "created_at": now,
             "user_message": user_message,
             "vault_id": resolution.get("vault_id"),
+            "vault_resolved": not resolution.get("error"),
             "scope_key": resolution.get("scope_key"),
             "scope_error": resolution.get("error"),
             "rewritten_query": "",
@@ -1128,8 +1130,26 @@ def _pop_turn_state(kwargs):
 # Session-end synthesis helpers (v0.7.0)
 # ---------------------------------------------------------------------------
 
+def _persist_turns_locked(session_id):
+    """Never evict from the active epoch until the durable append succeeds."""
+    pending = _unsaved_turns.get(session_id)
+    while pending:
+        entry = pending[0]
+        if _session_buffer_store is not None:
+            try:
+                _session_buffer_store.append(session_id, entry)
+            except (OSError, ValueError) as exc:
+                logger.warning("[bdh-bridge] local append deferred: %s", type(exc).__name__)
+                return False
+        buf = _session_buffers.setdefault(session_id, [])
+        buf.append(pending.pop(0))
+        del buf[:-200]
+    _unsaved_turns.pop(session_id, None)
+    return True
+
+
 def _remember_session_turn(session_id, user_message, assistant_text,
-                           vault_id=None, context_only=False):
+                           vault_id=None, context_only=False, *, vault_resolved=False):
     """Append one safe turn and its resolved vault to the session buffer.
 
     ``context_only=False`` means the turn was already written directly to BDH
@@ -1147,24 +1167,24 @@ def _remember_session_turn(session_id, user_message, assistant_text,
         # must not resurrect a session that was already drained.
         if session_id in _flushed_sessions:
             return
-        buf = _session_buffers.setdefault(session_id, [])
-        # Cap buffer length to bound memory on very long sessions.
-        if len(buf) >= 200:
-            buf.pop(0)
+        _session_buffers.setdefault(session_id, [])
         entry = {
             "user": (user_message or "")[:_SESSION_TURN_USER_MAX_CHARS],
             "assistant": (assistant_text or "")[:_SESSION_TURN_ASSISTANT_MAX_CHARS],
             "vault_id": vault_id,
             "context_only": bool(context_only),
         }
-        buf.append(entry)
+        # A successfully resolved *absence* of an override is different from
+        # a legacy turn with unknown provenance. Preserve it across restarts.
+        if vault_id is None and vault_resolved:
+            entry["resolved_default"] = True
+        pending = _unsaved_turns.setdefault(session_id, [])
+        pending.append(entry)
+        del pending[:-200]
+        _persist_turns_locked(session_id)
     if _session_idle_watcher is not None:
         _session_idle_watcher.mark_live(session_id)
-    if _session_buffer_store is not None:
-        # Same caps as the in-memory buffer: the persisted copy is what a restarted
-        # process recovers from, so a narrower limit here would silently downgrade
-        # the transcript after a restart.
-        _session_buffer_store.append(session_id, entry)
+
 
 
 def _build_session_transcript(buf):
@@ -1198,7 +1218,19 @@ def _build_session_transcript(buf):
     return transcript, accepted_count, context_only_count
 
 
-def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None):
+def _refresh_epoch_locked(session_id, store):
+    current = store.snapshot(session_id)
+    if current:
+        _session_buffers[session_id] = current
+        if _session_idle_watcher is not None:
+            _session_idle_watcher.mark_live(session_id)
+    else:
+        _session_buffers.pop(session_id, None)
+    logger.warning("[bdh-bridge] durable session changed — synthesis deferred")
+
+
+def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None,
+                             *, claim_home=None, closed_guard=None, live_guard=None):
     """Fire-and-forget a curated session synthesis to BDH, if worth it.
 
     ``final=True`` (finalize/reset) is the authoritative teardown: the buffer
@@ -1223,63 +1255,68 @@ def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None
             else:
                 _session_idle_requested.add(session_id)
             return
+        if not _persist_turns_locked(session_id):
+            if _session_idle_watcher is not None:
+                _session_idle_watcher.mark_live(session_id)
+            return
         buf = _session_buffers.get(session_id, [])
-        if len(buf) < _SESSION_SYNTH_MIN_TURNS:
+        store = _session_buffer_store
+        short = len(buf) < _SESSION_SYNTH_MIN_TURNS
+        if short and not final:
+            return
+        scopes = {turn.get("vault_id") for turn in buf}
+        if short or len(scopes) != 1:
+            # Never mark an epoch as final until the durable snapshot matches.
+            if store is not None and not store.remove(session_id, expected=buf):
+                _refresh_epoch_locked(session_id, store)
+                return
+            if not short:
+                logger.warning("[bdh-bridge] mixed vault scopes — synthesis rejected")
+            _session_buffers.pop(session_id, None)
+            _session_idle_requested.discard(session_id)
             if final:
-                # Authoritative teardown: drain so a short session can never be
-                # synthesized later.
-                _session_buffers.pop(session_id, None)
                 _flushed_sessions.add(session_id)
                 _session_finalize_requested.discard(session_id)
-                _session_idle_requested.discard(session_id)
-                if _session_buffer_store is not None:
-                    _session_buffer_store.remove(session_id)
-            # Idle: leave the buffer intact; the epoch stays open for a later
-            # flush once enough turns have accumulated.
             return
-        # Worth synthesizing: drain the current epoch and mark it flushed.
+        synthesis_vault_id = next(iter(scopes))
+        if not synthesis_vault_id and not all(t.get("resolved_default") is True for t in buf):
+            logger.warning("[bdh-bridge] unresolved legacy scope — session retained, not sent")
+            return
+
+        # Compact the transcript, keeping user questions and assistant answers.
+        transcript, accepted_count, context_only_count = _build_session_transcript(buf)
+
+        transcript_sha256 = hashlib.sha256(transcript.encode("utf-8")).hexdigest()
+
+        # Audit metadata: a deterministic synthesis id makes retries of the same
+        # session epoch idempotent downstream. The transcript itself never enters
+        # the audit record — only its hash.
+        metadata = {
+            "synthesis_id": str(uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"bdh-session-synthesis:v1:{session_id}:{transcript_sha256}",
+            )),
+            "session_id": session_id,
+            "queued_at": time.time(),
+            "transcript_sha256": transcript_sha256,
+            "transcript_sha256_scope": "user_prompt_utf8",
+            "accepted_count": accepted_count,
+            "context_only_count": context_only_count,
+        }
+
+        # Serialize the transition with append. A concurrent process may
+        # have changed the file; claim compares before moving any turns.
+        token = None
+        if store is not None:
+            token = store.claim(session_id, buf, metadata)
+            if token is None:
+                _refresh_epoch_locked(session_id, store)
+                return
+        _session_buffers.pop(session_id, None)
+        _session_idle_requested.discard(session_id)
         if final:
             _flushed_sessions.add(session_id)
             _session_finalize_requested.discard(session_id)
-        else:
-            _session_idle_requested.discard(session_id)
-        buf = _session_buffers.pop(session_id, None)
-    if not buf:
-        return
-
-    # A single synthesis request cannot safely contain turns from different
-    # vaults. Treat an absent scope as its own (legacy/default) scope, so a
-    # later client-scoped turn cannot silently join it.
-    scopes = {turn.get("vault_id") for turn in buf}
-    if len(scopes) > 1:
-        logger.warning(
-            f"[bdh-bridge] session {session_id}: mixed vault scopes "
-            f"({scopes!r}) — synthesis rejected"
-        )
-        if _session_buffer_store is not None:
-            _session_buffer_store.remove(session_id)
-        return
-    synthesis_vault_id = next(iter(scopes), None)
-
-    # Compact the transcript, keeping user questions and assistant answers.
-    transcript, accepted_count, context_only_count = _build_session_transcript(buf)
-
-    transcript_sha256 = hashlib.sha256(transcript.encode("utf-8")).hexdigest()
-
-    # Audit metadata: a deterministic synthesis id makes retries of the same
-    # session epoch idempotent downstream. The transcript itself never enters
-    # the audit record — only its hash.
-    metadata = {
-        "synthesis_id": str(uuid.uuid5(
-            uuid.NAMESPACE_URL,
-            f"bdh-session-synthesis:v1:{session_id}:{transcript_sha256}",
-        )),
-        "session_id": session_id,
-        "queued_at": time.time(),
-        "transcript_sha256": transcript_sha256,
-        "accepted_count": accepted_count,
-        "context_only_count": context_only_count,
-    }
 
     query = (
         "Synthesis of an entire agent session. Extract and record any durable "
@@ -1292,7 +1329,13 @@ def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None
     # after BDH accepted the request, which is what makes it the right place for
     # a caller to record that the content landed (a digest written on a failure
     # would drop that transcript permanently).
+    home = claim_home or (store.home if store is not None else None)
+
     def _notify_success():
+        if home is not None:
+            SessionAttempts(home).confirm(metadata)
+        if store is not None:
+            store.acknowledge(token)
         if on_success is not None:
             try:
                 on_success(transcript_sha256)
@@ -1300,18 +1343,29 @@ def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None
                 logger.warning(f"[bdh-bridge] session synthesis on_success error: {cb_err}")
 
     try:
+        if home is not None:
+            prior = SessionAttempts(home).reserve(metadata, synthesis_vault_id, closed_guard, live_guard)
+            if prior is not None:
+                # The standalone process may reconcile a dropped HTTP response
+                # by reading the original audit. Never POST to find out.
+                if (wait and closed_guard is None and synthesis_vault_id
+                        and prior["vault"] == synthesis_vault_id and prior["sha"] == transcript_sha256
+                        and _audit_confirms(dict(metadata, queued_at=prior["queued_at"]), synthesis_vault_id)):
+                    _notify_success()
+                else:
+                    logger.warning("[bdh-bridge] previous synthesis attempt; dispatch suppressed")
+                return
         _bdh_query_async(
             query_text=query,
             user_prompt=transcript,
             source="session_synthesis",
             vault_id=synthesis_vault_id,
+            vault_resolved=True,
             metadata=metadata,
             wait=wait,
             on_success=_notify_success,
         )
-        if _session_buffer_store is not None:
-            _session_buffer_store.remove(session_id)
-        logger.info(f"[bdh-bridge] session {session_id} synthesis queued ({len(buf)} turns)")
+        logger.debug("[bdh-bridge] synthesis dispatch returned; only a receipt confirms delivery")
     except Exception as e:
         logger.warning(f"[bdh-bridge] session synthesis start error: {e}")
 
@@ -1576,9 +1630,52 @@ def _format_bdh_context(result):
     ])
 
 
+def _successful_synthesis_row(row):
+    if row.get("outcome") == "staged":
+        return row.get("staged_count", 0) > 0
+    # A successful, empty extraction is terminal. 'noop' with a staging
+    # error or staging disabled is not. Do not retry an uncertain POST.
+    return row.get("outcome") == "noop" and (
+        row.get("reason") == "extractor produced no concepts"
+        or row.get("reason", "").startswith("all concepts already staged ("))
+
+
+def _synthesis_acknowledged(result, metadata, vault_id):
+    """An HTTP 200 alone can also mean extraction or staging failed."""
+    if not isinstance(result, dict) or result.get("error"):
+        return False
+    target = result.get("vault_id")
+    if not isinstance(target, str) or not target or (vault_id and target != vault_id):
+        return False
+    if "synthesis_ack" in result:
+        ack = result["synthesis_ack"]
+        return (isinstance(ack, dict) and ack.get("synthesis_id") == metadata["synthesis_id"]
+                and ack.get("state") in ("staged", "committed")
+                and ack.get("transcript_sha256_verified") is True)
+
+    return _audit_confirms(metadata, target)
+
+
+def _audit_confirms(metadata, target):
+    # Released Harness versions write the audit before returning /api/query,
+    # but do not yet return a receipt. Bind the readback to THIS submission,
+    # not just the deterministic ID (which is shared across attempts).
+    activity = _bdh_request("/api/synthesis-activity?" + urllib.parse.urlencode({"vault_id": target}),
+                            timeout=10, retries=1)
+    if not isinstance(activity, dict) or activity.get("vault_id") != target:
+        return False
+    for row in activity.get("activities", []):
+        if (row.get("source") != "session_synthesis" or row.get("vault") != target
+                or row.get("queued_at") != str(metadata["queued_at"])
+                or any(row.get(k) != metadata[k] for k in ("synthesis_id", "session_id", "transcript_sha256"))):
+            continue
+        return _successful_synthesis_row(row)
+    return False
+
+
 def _bdh_query_async(query_text, user_prompt=None, source="assistant_response",
                      on_success=None, on_complete=None, vault_id=None,
-                     metadata=None, wait=False):
+                     metadata=None, wait=False, *, vault_resolved=False):
     """Fire-and-forget query — used by hooks.
 
     Per-turn writes (``source="assistant_response"``) use
@@ -1628,7 +1725,8 @@ def _bdh_query_async(query_text, user_prompt=None, source="assistant_response",
     def _worker():
         try:
             payload = {"query": query_text}
-            resolved_vault_id = _resolve_vault_id(vault_id)
+            # A lifecycle thread has no right to reinterpret a turn's routing.
+            resolved_vault_id = vault_id if vault_resolved else _resolve_vault_id(vault_id)
             if resolved_vault_id:
                 payload["vault_id"] = resolved_vault_id
             if user_prompt:
@@ -1645,6 +1743,10 @@ def _bdh_query_async(query_text, user_prompt=None, source="assistant_response",
             )
             result = _bdh_request("/api/query", payload, timeout=request_timeout, retries=2,
                                   retry_on_timeout=False)
+            if (source == "session_synthesis" and metadata and metadata.get("synthesis_id")
+                    and not _synthesis_acknowledged(result, metadata, resolved_vault_id)):
+                logger.warning("[bdh-bridge] session synthesis not acknowledged; not retrying")
+                return
             if result:
                 new = result.get("new_concepts", [])
                 activated = len(result.get("activated_notes", []))
@@ -2120,6 +2222,7 @@ def _on_post_api_request(**kwargs):
 
         session_id = kwargs.get("session_id")
         captured_vault_id = turn_state.get("vault_id")
+        vault_resolved = turn_state.get("vault_resolved", False)
         if store_candidate is False:
             # v0.10.0: turns that are not durable enough for a direct write can
             # still carry causal context needed by later turns in the same
@@ -2128,7 +2231,7 @@ def _on_post_api_request(**kwargs):
             # in-flight assistant_response writes.
             _remember_session_turn(
                 session_id, user_message, text, captured_vault_id,
-                context_only=True,
+                context_only=True, vault_resolved=vault_resolved,
             )
             logger.info("[bdh-bridge] write skipped — store_candidate=false; retained as context_only")
             return
@@ -2154,9 +2257,10 @@ def _on_post_api_request(**kwargs):
         try:
             _bdh_query_async(
                 query, user_prompt=user_prompt, source="assistant_response",
-                vault_id=turn_state.get("vault_id"),
+                vault_id=captured_vault_id, vault_resolved=vault_resolved,
                 on_success=lambda: _remember_session_turn(
                     session_id, user_message, text, captured_vault_id,
+                    vault_resolved=vault_resolved,
                 ),
                 on_complete=(
                     lambda: _session_write_complete(session_id)

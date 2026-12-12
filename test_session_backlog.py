@@ -171,7 +171,7 @@ def test_recover_backlog_goes_through_the_same_gates(tmp_path, monkeypatch):
             return ("\n".join(t["user"] for t in buf), 1, 0)
 
         @staticmethod
-        def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None):
+        def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None, *, claim_home, live_guard):
             flushed.append(session_id)
             if on_success is not None:
                 # The real flush digests what _build_session_transcript returns and
@@ -207,7 +207,7 @@ def test_recovery_records_the_digest_on_success(tmp_path, monkeypatch):
             return ("TRANSCRIPT BODY", 1, 0)
 
         @staticmethod
-        def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None):
+        def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None, *, claim_home, live_guard):
             if on_success is not None:
                 # Mirror the real flush: digest the builder's output.
                 import hashlib
@@ -238,7 +238,7 @@ def test_a_failed_post_does_not_record_the_digest(tmp_path, monkeypatch):
             return ("TRANSCRIPT BODY", 1, 0)
 
         @staticmethod
-        def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None):
+        def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None, *, claim_home, live_guard):
             pass  # the POST failed, so on_success is never called
 
     w.bridge = Stub()

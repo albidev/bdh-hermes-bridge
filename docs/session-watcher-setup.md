@@ -20,7 +20,7 @@ Do not enable the plugin or turn on conversation hooks merely to test the standa
 
 The standalone session watcher handles TUI, Mission Control and Desktop 1:1 sessions. Hosted rooms use the separate room watcher and room registry; do not point both at the same ledger.
 
-Desktop sessions use the persisted SessionDB source `desktop`; no Desktop UI or Hermes core changes are needed. Adding this source does not authorize synthesis by itself: the same actor policy applies. **On upgrade, an existing actor mapping or `allow_default_core_sessions: true` may make previously ignored Desktop sessions eligible**, including the bounded startup backlog. Run the non-writing `--check` preflight before restarting an existing watcher; inspect a bounded history dry-run only with separate operator approval. Use `--backlog-limit 0` to disable historical submissions, not as a substitute for the positive preflight.
+Preflight, live selection and default-profile authorization use the same persisted surface. Modern SessionDB rows may be `local/desktop`, `gui/desktop` or `local/tui` (`source/created_source`). A `local` row alone is never sufficient. Legacy rows and databases without `created_source` still use their explicit surface; no Desktop UI or Hermes core changes are needed. Adding this source does not authorize synthesis by itself: the same actor policy applies. **On upgrade, an existing actor mapping or `allow_default_core_sessions: true` may make previously ignored Desktop sessions eligible**, including the bounded startup backlog. Run the non-writing `--check` preflight before restarting an existing watcher; inspect a bounded history dry-run only with separate operator approval. Use `--backlog-limit 0` to disable historical submissions, not as a substitute for the positive preflight.
 
 ## 2. Agent procedure and stop gates
 
@@ -327,6 +327,20 @@ For rollback after an unexpected candidate or write: stop the watcher first; pre
 The watcher opens Hermes SessionDB read-only, but it reconstructs raw user/assistant text in memory and submits a bounded transcript to the configured Harness endpoint. The selected Harness completion provider may be local or cloud; embeddings have their own provider path. Transcript hashes and audit metadata do not make the transcript anonymous or remove it from Hermes databases, provider requests, candidate staging, or approved notes.
 
 The session watcher has its own digest ledger (`BDH_SESSION_SYNTHESIS_LEDGER_FILE`, default `$HERMES_HOME/bdh-session-synthesis-ledger.json`) and idle state file (`$HERMES_HOME/bdh-session-synthesis-watcher.json`). The room watcher has different ledgers. Do not share ledger files between processes: each process caches and rewrites its ledger. Back up policy, state, ledger, SessionDB and relevant Harness audit/candidate/vault data before destructive maintenance.
+
+## Coverage watchdog and closed-session recovery
+
+Run `python session_synthesis_watcher.py --check-coverage` from the default profile, with the same environment and actor policy as the daemon. This is a separate, read-only probe for an external watchdog. It does not install a schedule. It compares default-profile sessions with a completed exchange and last activity between seven days and ten minutes ago against session synthesis audits across all vaults. It does not read message bodies or emit session IDs. Exit codes: `0` no gaps, `1` unaudited or unconfirmed sessions, `2` check unavailable or refused. Gaps are **not** candidate counts or permission to replay: actor policy may legitimately exclude some sessions. A successful empty extraction counts as coverage.
+
+The live watcher and startup backlog still handle **open** sessions only. To repair a specific closed session, first verify provider, staging, backup and authorization. Stop conflicting producers. Use the same `HERMES_HOME`, policy, buffer and ledger paths for both commands. Do not select a secondary profile as home.
+
+```sh
+python session_synthesis_watcher.py --plan-closed SESSION_ID
+# Only after operator approval, with the exact digest from the plan:
+python session_synthesis_watcher.py --submit-closed SESSION_ID --expect-sha256 SHA256
+```
+
+Planning reads the one transcript locally. Submission rechecks eligibility and sends that snapshot to the configured Harness; it requires `BDH_SESSION_SYNTH_ENABLED=true`. Both refuse an open, recent, out-of-window, ambiguous, already audited, locally buffered, claimed or ledgered session, or a destination other than authorized Core. Hooks and both watcher paths serialize attempts in `$HERMES_HOME/bdh-session-attempts/state.sqlite`, separate from the daemon's cached success ledger. Keep that file with the buffer and ledger backups. If the watcher uses a custom ledger, pass the same `--ledger-path` to plan and submit. An exact transcript already attempted is not sent again; an unconfirmed closed repair also fences other epochs until reconciled. Exit `2` after an ambiguous send means inspect the audit and candidate files; do not delete the marker and retry blindly. A confirmed run can still produce zero candidates. No approval or promotion is performed.
 
 ## References
 

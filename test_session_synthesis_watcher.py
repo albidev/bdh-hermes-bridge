@@ -692,3 +692,46 @@ def test_default_core_backlog_dry_run_never_flushes_or_records(tmp_path, monkeyp
     assert not ledger_path.exists()
     assert not idle_path.exists()
     assert db_path.read_bytes() == db_before
+
+
+@pytest.mark.parametrize("source,created,visible", [
+    ("local", "desktop", True), ("gui", "desktop", True), ("local", "tui", True),
+    ("local", "mission-control", True), ("mission-control", None, True),
+    ("local", "cli", False), ("local", "acp", False), ("local", None, False),
+    ("bot_room", "desktop", False), ("cron", "tui", False),
+    ("gui", "cli", False), ("desktop", "cli", False), ("gui", None, False),
+])
+def test_created_surface_controls_preflight_idle_and_trust(tmp_path, monkeypatch, source, created, visible):
+    path = tmp_path / "state.db"
+    _db(path, source=source, profile_name="default")
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE sessions ADD COLUMN created_source TEXT")
+        db.execute("UPDATE sessions SET created_source=?", (created,))
+    policy = tmp_path / "policy.json"
+    policy.write_text('{"allow_default_core_sessions":true}')
+    monkeypatch.setenv("BDH_SYNTHESIS_POLICY_FILE", str(policy))
+    watcher = TranscriptIdleWatcher(db_path=path, state_path=tmp_path / "idle.json")
+    assert watcher._inspect_database(path)["open_sessions"] == int(visible)
+    assert watcher.session_activity() == ({"s1": 1000.0} if visible else {})
+    assert watcher.rebuild_turns("s1")[0]["vault_id"] == ("core" if visible else None)
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE sessions SET ended_at=1100")
+    assert not watcher.session_activity()
+    assert watcher._inspect_database(path)["open_sessions"] == 0
+
+
+def test_created_surface_keeps_actor_and_secondary_db_boundaries(tmp_path, monkeypatch):
+    path = tmp_path / "state.db"
+    secondary = tmp_path / "profiles" / "other" / "state.db"
+    secondary.parent.mkdir(parents=True)
+    _db(path, source="local", profile_name="default", user_text="ask @unknown")
+    _db(secondary, session_id="s2", source="local", profile_name="default")
+    for db_path in [path, secondary]:
+        with sqlite3.connect(db_path) as db:
+            db.execute("ALTER TABLE sessions ADD COLUMN created_source TEXT DEFAULT 'desktop'")
+    policy = tmp_path / "policy.json"
+    policy.write_text('{"allow_default_core_sessions":true}')
+    monkeypatch.setenv("BDH_SYNTHESIS_POLICY_FILE", str(policy))
+    watcher = TranscriptIdleWatcher(db_path=path, state_path=tmp_path / "idle.json")
+    assert set(watcher.session_activity()) == {"s1", "s2"}
+    assert watcher.backlog(now=1700) == []

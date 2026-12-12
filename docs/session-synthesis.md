@@ -135,6 +135,14 @@ Synthesis uses deterministic scope captured for the turn write path. Explicit va
 
 The semantic overlay in `vault_router.py` is **retrieval-only**. It can select a vault for a read when deterministic scope has no result, but that result is deliberately NOT saved into write state or synthesis buffers. A topic match is not write permission. Standalone watchers apply an additional actor-policy gate from `synthesis_scope.py`; do not conflate it with hook routing. See [operations](operations.md) and [semantic router](semantic-vault-router.md).
 
+## Durable delivery and profile scope
+
+A successful turn-level resolution with no override means **use the Harness default**, not “ask the idle thread for its current profile”. This decision is persisted as `resolved_default` on those turns. A missing value on a legacy unscoped turn is not proof; do not infer a vault or send it under a different profile.
+
+When the durable buffer is active, dispatch moves the exact active epoch into `pending` in the same locked file, keyed by an opaque attempt token. Only that token is removed on confirmation, even if a newer epoch has started. A worker launch failure, timeout, unreadable audit, invalid receipt or staging error leaves the claim available for manual reconciliation. Pending entries are not active turns and are not automatically reposted on startup. They contain private transcript text: protect the file, back it up before migration and stop old writers before upgrading. Older versions do not preserve `pending` on rewrite.
+
+A native receipt must match the synthesis ID and report `staged` or `committed` with verified transcript hash. For released Harness versions without a receipt, the worker reads back `/api/synthesis-activity` and checks vault, source, session, ID, digest, queue time and outcome. This fallback matches audit metadata; it is **not** independent server-side verification of the bytes. A confirmed empty extraction or all-duplicates result is terminal, not a new candidate. See [coverage and recovery](session-watcher-setup.md#coverage-watchdog-and-closed-session-recovery).
+
 ## Synthesis request
 
 The bridge sends a single asynchronous BDH request with:
@@ -146,10 +154,11 @@ The bridge sends a single asynchronous BDH request with:
   "source": "session_synthesis",
   "vault_id": "<resolved vault, when scoped>",
   "metadata": {
-    "synthesis_id": "<uuid4>",
+    "synthesis_id": "<deterministic uuid5>",
     "session_id": "<session-id>",
     "queued_at": 1700000000.0,
-    "transcript_sha256": "<sha256-hex>"
+    "transcript_sha256": "<sha256-hex>",
+    "transcript_sha256_scope": "user_prompt_utf8"
   }
 }
 ```
