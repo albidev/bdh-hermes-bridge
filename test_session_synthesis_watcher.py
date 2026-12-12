@@ -230,8 +230,34 @@ def test_watcher_routes_opted_in_default_profile_session_to_core(tmp_path, monke
     ("tui", "default", "ask @unknown about", None),
     ("mission-control", "client-a", "decision", None),
     ("cron", "default", "decision", None),
+    ("desktop", "default", "email demo@example.com", "core"),
+    ("desktop", "default", "email dev+ops@client-a-team.example", "core"),
+    ("desktop", "default", "@client-b: email dev@client-a-team.example", "vault-b"),
+    ("desktop", "client-a", "email dev@client-a-team.example", None),
+    ("desktop", "default", "install @fictional-team/project", "core"),
+    ("desktop", "default", "npm i @client-a/ui@1.2.3", "core"),
+    ("desktop", "default", "(@CLIENT-B) review `@client-a/ui`", "vault-b"),
+    ("desktop", "default", "@unknown: check @client-a/ui", None),
+    ("desktop", "client-a", "import from '@client-a/tools'", None),
     ("desktop", "default", "ask @client-a about", "vault-a"),
     ("desktop", "default", "ask @unknown about", None),
+    ("desktop", "default", "@client-a +@client-b: review this", None),
+    ("desktop", "default", "@client-a+@client-b: review this", None),
+    ("desktop", "default", "@client-a@client-b: review this", None),
+    ("desktop", "default", "@client-a@client-b/docs", None),
+    ("desktop", "default", "@client-a@client-b/https://example.com", None),
+    ("desktop", "default", "@client-a @client-b/https://example.com", None),
+    ("desktop", "default", "@client-b@client-b@client-a", None),
+    ("desktop", "default", "@client-a@client-a", "vault-a"),
+    ("desktop", "default", "npm i @client-a/ui@client-b", "core"),
+    ("desktop", "default", "npm i @client-a/ui-@client-b", "core"),
+    ("desktop", "default", "@client-a @client-b/mailto:team@example.com", None),
+    ("desktop", "default", "@client-b: try @client-a/ui: see docs", "vault-b"),
+    ("desktop", "default", "请@client-b：检查一下", "vault-b"),
+    ("desktop", "default", "@client-a 和@client-b：请一起检查", None),
+    ("desktop", "default", "email caffè@client-a-team.example", "core"),
+    ("desktop", "default", "+@unknown", None),
+    ("desktop", "default", "-@client-a: review this", "vault-a"),
     ("desktop", "default", "ask @client-a and @client-b about", None),
     ("desktop", "client-a", "decision", None),
     ("desktop", None, "decision", None),
@@ -662,8 +688,8 @@ def test_profile_session_idle_transition_flushes_authorised_turns(tmp_path, monk
 
 @pytest.mark.parametrize("source", ["tui", "mission-control", "desktop"])
 def test_default_core_backlog_dry_run_never_flushes_or_records(tmp_path, monkeypatch, capsys, source):
-    from synthesis_ledger import SynthesisLedger
     import __init__ as bridge_mod
+    from synthesis_ledger import SynthesisLedger
 
     db_path = tmp_path / "state.db"
     _db(db_path, source=source, profile_name="default")

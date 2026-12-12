@@ -59,8 +59,17 @@ ROOM_REGISTRY_ENV = "BDH_ROOM_VAULT_REGISTRY"
 _DEFAULT_PROFILE_NAMES = frozenset({"", "default", "none"})
 
 # An addressed actor: ``@handle`` where handle is a bot/profile identifier.
-# Deliberately narrow — it matches handles only, never free text.
-_MENTION_RE = re.compile(r"@([A-Za-z0-9][A-Za-z0-9_.-]{0,63})")
+# Match whole tokens in priority order. A dotted email domain may follow a
+# Unicode local part. Otherwise use the handle alphabet for word boundaries
+# so unspaced text (请@alice) and adjacent actors (@alice@bob) still work.
+_MENTION_TOKEN_RE = re.compile(
+    r"(?<=\w)@[\w-]+(?:\.[\w-]+)+"  # email
+    r"|(?<![A-Za-z0-9_])(?:"
+    r"@[A-Za-z0-9_.-]+/(?![A-Za-z][A-Za-z0-9+.-]*:\S)"  # scope, not /scheme:...
+    r"[A-Za-z0-9_~-][A-Za-z0-9._~-]*(?:@[A-Za-z0-9._~-]+)?"  # package and tag
+    r"|(?P<actors>(?:@[A-Za-z0-9][A-Za-z0-9_.-]{0,63})+)"
+    r")"
+)
 
 
 @dataclass(frozen=True)
@@ -221,10 +230,13 @@ def extract_mentions(*texts: Any) -> list[str]:
     for text in texts:
         if not isinstance(text, str) or not text:
             continue
-        for handle in _MENTION_RE.findall(text):
-            folded = handle.casefold()
-            if folded not in seen:
-                seen.append(folded)
+        for token in _MENTION_TOKEN_RE.finditer(text):
+            run = token.group("actors")
+            if not run:
+                continue
+            for handle in run[1:].casefold().split("@"):
+                if handle not in seen:
+                    seen.append(handle)
     return seen
 
 
