@@ -3991,37 +3991,48 @@ def test_explicit_client_command_routes_and_strips_selector_from_bdh_state(
     [{"text": "client:client-a"}, {"text": "Explain the Storeden flow."}],
     [{"text": "client:cli"}, {"text": "ent-a Explain the Storeden flow."}],
 ])
-def test_rewrite_context_strips_selector_from_prior_user_turns(prior):
-    context = bridge._extract_context(
-        [
+def test_client_command_rewrite_excludes_prior_user_turns(monkeypatch, prior):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    _set_registry_request(monkeypatch, ["vault-a"], [])
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    captured = []
+    monkeypatch.setattr(bridge, "_rewrite_query", lambda msg, ctx: captured.append((msg, ctx)) or {
+        "should_retrieve": False, "store_candidate": False, "query": msg,
+    })
+    question = "How are the orders synchronized?"
+    bridge._on_pre_llm_call(
+        session_id="command-prior", user_message="client:client-a " + question,
+        conversation_history=[
             {"role": "user", "content": prior},
             {"role": "assistant", "content": "It synchronizes orders."},
         ],
-        exclude_message="current user message", command_client_id="client-a",
     )
+    assert captured == [(question, "")]
 
-    assert context.splitlines()[0] == "[user] Explain the Storeden flow."
-    assert "It synchronizes orders." in context
+
+def test_ordinary_rewrite_keeps_assistant_literal():
+    history = [{"role": "assistant", "content": "client:a is a literal example."}]
+    assert bridge._extract_context(history) == "[assistant] client:a is a literal example."
 
 
 @pytest.mark.parametrize("current", [
-    "client:a Explain the queue?",
-    [{"text": "client:a Explain "}, {"text": "the queue?"}],
-    [{"text": "client:a Expl"}, {"text": "ain the queue?"}],
-    [{"text": "client:a"}, {"text": "Expl"}, {"text": "ain the queue?"}],
-    [{"text": "cli"}, {"text": "ent:a"}, {"text": "Explain"}, {"text": "the queue?"}],
+    "Please explain the queue?",
+    [{"text": "Please explain "}, {"text": "the queue?"}],
+    [{"text": "Please expl"}, {"text": "ain the queue?"}],
+    [{"text": "Please"}, {"text": "expl"}, {"text": "ain the queue?"}],
+    [{"text": "Ple"}, {"text": "ase"}, {"text": "explain"}, {"text": "the queue?"}],
 ])
-def test_rewrite_excludes_only_current_command_and_keeps_repeated_history(monkeypatch, current):
-    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
-    _set_registry_request(monkeypatch, ["vault-a"], [])
+def test_rewrite_excludes_only_current_question_and_keeps_repeated_history(monkeypatch, current):
+    _set_scope_map(monkeypatch, {})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
     monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
     captured = []
     monkeypatch.setattr(bridge, "_rewrite_query", lambda msg, ctx: captured.append(ctx) or {
         "should_retrieve": False, "store_candidate": False, "query": msg,
     })
-    question = "Explain the queue?"
+    question = "Please explain the queue?"
     bridge._on_pre_llm_call(
-        session_id="repeat-command", user_message="client:a " + question,
+        session_id="repeat-question", user_message=question,
         conversation_history=[
             {"role": "user", "content": question},
             {"role": "assistant", "content": question},
@@ -4029,6 +4040,38 @@ def test_rewrite_excludes_only_current_command_and_keeps_repeated_history(monkey
         ],
     )
     assert captured == [f"[user] {question}\n[assistant] {question}"]
+
+
+@pytest.mark.parametrize("rejected", ["client:b", "client:unknown", "client:bad/id", "client:a"])
+def test_client_command_rewrite_never_replays_rejected_history(monkeypatch, rejected):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "client:b": "vault-b"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    contexts = []
+
+    def rewrite(msg, ctx):
+        contexts.append(ctx)
+        return {"should_retrieve": True, "store_candidate": True, "query": ctx or msg}
+
+    monkeypatch.setattr(bridge, "_rewrite_query", rewrite)
+    sid = "reject-history"
+    first = "client:a Explain the queue implementation?"
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message=first)
+    assert requests[-1][1]["vault_id"] == "vault-a"
+    requests.clear()
+    denied = rejected + " Describe the private deployment schedule."
+    fields = {"sender_id": "other"} if rejected == "client:a" else {}
+    bridge._on_pre_llm_call(session_id=sid, turn_id=2, user_message=denied, **fields)
+    assert not requests
+    followup = "Explain the queue retry policy in detail?"
+    bridge._on_pre_llm_call(session_id=sid, turn_id=3, user_message=followup, conversation_history=[
+        {"role": "user", "content": first}, {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": denied}, {"role": "assistant", "content": "private reply"},
+        {"role": "user", "content": followup},
+    ])
+    assert contexts == ["", ""]
+    assert requests[-1][1]["query"] == followup
 
 
 def test_current_command_turn_is_excluded_after_selector_stripping(monkeypatch):
@@ -4339,16 +4382,14 @@ def test_client_command_followup_refuses_untrusted_scope(monkeypatch, case):
     ["client:a", "Explain the queue?"], ["cli", "ent:a", "Explain the queue?"],
     ["client:", "a", "Explain the queue?"], ["cli", "ent:a", "cli", "ent:a", "Explain the queue?"],
 ])
-def test_client_command_rewrite_removes_echo_without_losing_block_text(blocks):
-    history = [{"role": role, "content": [{"text": part} for part in blocks]}
-               for role in ("user", "assistant")]
-    assert bridge._extract_context(history) == "[user] Explain the queue?\n[assistant] Explain the queue?"
+def test_client_command_removes_echo_without_losing_block_text(blocks):
+    parts = bridge.client_command.text_parts([{"text": part} for part in blocks])
+    assert bridge.client_command.without_selector(parts, "a") == "Explain the queue?"
 
 
 @pytest.mark.parametrize("blocks", [["cli", "tools"], ["client:a", "cli", "tools"]])
 def test_client_command_preserves_body_block_separators(blocks):
-    history = [{"role": "assistant", "content": blocks}]
-    assert bridge._extract_context(history, command_client_id="a") == "[assistant] cli tools"
+    assert bridge.client_command.without_selector(blocks, "a") == "cli tools"
 
 
 def test_later_conflicting_client_command_cannot_retarget_session(monkeypatch):
@@ -4406,6 +4447,22 @@ def test_client_command_rejects_nontext_map_fields(monkeypatch, field):
                             user_message="client:a Explain the queue implementation?")
     assert requests == []
     assert bridge._turn_states["malformed-field"]["scope_error"]
+
+
+@pytest.mark.parametrize("resolver", [False, True])
+def test_client_command_rejects_malformed_project_overlay(monkeypatch, tmp_path, resolver):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "project:p": ""})
+    mapping = tmp_path / "scope.json"
+    mapping.write_text(json.dumps({"project:p": "vault-a"}), encoding="utf-8")
+    monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_FILE", str(mapping))
+    if resolver:
+        _set_vault_resolver(monkeypatch, lambda ctx: pytest.fail("unexpected resolver call"))
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    bridge._on_pre_llm_call(session_id="bad-project", project_id="p",
+                            user_message="client:a Explain the queue implementation?")
+    assert requests == []
+    assert bridge._turn_states["bad-project"]["scope_error"]
 
 
 def test_client_command_checks_metadata_identity_even_without_top_level_sender(monkeypatch):

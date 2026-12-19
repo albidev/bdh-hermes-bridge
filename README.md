@@ -208,7 +208,9 @@ uses the existing scope map (`client:client-a` → a BDH vault ID), not the
 pluggable resolver, and the mapped ID is checked against the live `GET
 /api/vaults` registry before any automatic `/api/query`. An unknown selector
 causes no BDH request. Conflicting scope or identity fields in the hook and
-its metadata are rejected. An unregistered ID, an unavailable registry, or a
+its metadata are rejected. A malformed matching entry in either map source
+blocks the command even if the other source has a valid entry for that key.
+An unregistered ID, an unavailable registry, or a
 registry error (even alongside a vault list) prevents the query. Registry IDs
 must match literally. On later turns, conflicting hook fields still block the
 request, even when the selector is omitted. Bound follow-ups recheck the
@@ -225,9 +227,12 @@ It never restores permissions from history. If the caller omits or truncates
 history, the bridge cannot detect an earlier command after restart.
 
 Hermes receives the user's original chat message unchanged. The prefix is
-removed from the bridge's retrieval query, rewrite history, per-turn write
+removed from the bridge's retrieval query, per-turn write
 and session-synthesis buffer, including leading assistant echoes in command
-sessions. It is not added as system-prompt routing metadata. A
+sessions. On commands and bound follow-ups, the rewriter receives only the
+current request without the prefix. Raw history can include rejected turns
+and replies with no verified scope. The selector is not added as
+system-prompt routing metadata. A
 free-form mention does not activate this command selector. The separate
 optional semantic retrieval overlay remains retrieval-only and unchanged; it
 does not authorize writes.

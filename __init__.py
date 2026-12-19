@@ -1326,10 +1326,11 @@ def _resolve_client_command_scope(kwargs, client_id, *, binding=None):
         return scope_kwargs, _client_command_error("client scope map is invalid")
 
     client_candidate = f"client:{client_id}"
+    explicit, _ = _scope_candidates(scope_kwargs)
     if _scope_map_has_invalid_match(
-        scope_map, [client_candidate], allow_unprefixed=True
+        scope_map, explicit, allow_unprefixed=True
     ):
-        return scope_kwargs, _client_command_error("client selector mapping is invalid")
+        return scope_kwargs, _client_command_error("explicit scope mapping is invalid")
     matches = _scope_map_match(
         scope_map, [client_candidate], allow_unprefixed=True
     )
@@ -2279,7 +2280,7 @@ def _bdh_query_async(query_text, user_prompt=None, source="assistant_response",
 # ---------------------------------------------------------------------------
 
 def _extract_context(conversation_history, n=_CONTEXT_MESSAGES_N,
-                     max_chars=_CONTEXT_MSG_MAX_CHARS, exclude_message="", command_client_id=None):
+                     max_chars=_CONTEXT_MSG_MAX_CHARS, exclude_message=""):
     """Extract compact conversational context, excluding the current turn.
 
     Hermes passes conversation_history in pre_llm_call kwargs. Only user and
@@ -2302,12 +2303,12 @@ def _extract_context(conversation_history, n=_CONTEXT_MESSAGES_N,
         role = msg.get("role")
         parts = client_command.text_parts(msg.get("content", ""))
         if role == "user":
-            # Compare before stripping: identical questions in earlier turns
+            # Only skip the current question: repeats in earlier turns
             # (or echoed by the assistant) are still useful evidence.
             if (index == len(tail) - 1 and exclude_message
                     and client_command.matches_message(parts, exclude_message)):
                 continue
-        content = client_command.without_selector(parts, command_client_id)
+        content = " ".join(parts)
         if not content.strip():
             continue
         # Truncate long messages
@@ -2567,11 +2568,13 @@ def _on_pre_llm_call(**kwargs):
         should_retrieve = None
         store_candidate = None
         if _QUERY_REWRITE_ENABLED:
-            # Extract context from conversation_history
-            context_text = _extract_context(
-                kwargs.get("conversation_history"), exclude_message=original_msg,
-                command_client_id=(turn_state or {}).get("command_client_id"),
-            )
+            # Raw history has no per-turn scope evidence. It can contain a
+            # rejected request for another client and the assistant's reply.
+            context_text = ""
+            if command_client_id is None:
+                context_text = _extract_context(
+                    kwargs.get("conversation_history"), exclude_message=original_msg,
+                )
 
             # Call the rewrite LLM (classify + rewrite in one shot)
             rewrite_result = _rewrite_query(msg, context_text)
