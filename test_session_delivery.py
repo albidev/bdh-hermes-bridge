@@ -69,13 +69,12 @@ def test_scoped_synthesis_recheck_restored_single_vault(store, monkeypatch, capl
     elif mode == "multiplex-restart":
         from agent import secret_scope
         monkeypatch.setattr(secret_scope, "is_multiplex_active", lambda: True)
-        monkeypatch.setattr(bridge, "_SYNTH_RUNTIME_ID", "new-runtime")
     bridge._session_buffers.clear()
     bridge._session_buffers.update(store.all_sessions())
     sent = []
     monkeypatch.setattr(bridge, "_bdh_query_async", lambda **kw: sent.append(kw["vault_id"]))
     bridge._flush_session_synthesis("s", final=False)
-    if mode == "unchanged":
+    if mode in ("unchanged", "multiplex-restart"):
         assert sent == [vault_id]
     else:
         assert not sent and not _pending(store) and store.snapshot("s")

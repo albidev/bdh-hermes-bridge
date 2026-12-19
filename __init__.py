@@ -210,7 +210,6 @@ _BDH_PER_TURN_MAX_INFLIGHT = _bounded_int(
     os.environ.get("BDH_PER_TURN_MAX_INFLIGHT", "4"), 4, minimum=1, maximum=32
 )
 _turn_states = {}
-_SYNTH_RUNTIME_ID = uuid.uuid4().hex
 _session_buffers = {}  # session_id -> list of {"user": ..., "assistant": ...}
 _unsaved_turns = {}  # bounded per-session tail awaiting a successful local append
 _flushed_sessions = set()  # session_ids already flushed — never double-flush
@@ -1757,8 +1756,6 @@ def _remember_session_turn(session_id, user_message, assistant_text,
             "write_scope": write_scope,
             "context_only": bool(context_only),
         }
-        if write_scope == "single_vault":
-            entry["scope_runtime"] = _SYNTH_RUNTIME_ID
         pending = _unsaved_turns.setdefault(session_id, [])
         pending.append(entry)
         del pending[:-200]
@@ -1826,10 +1823,9 @@ def _synthesis_scope_allowed(turns, vault_id):
         if secret_scope is not None:
             routed = getattr(secret_scope, "serves_routed_profile", None)
             if secret_scope.is_multiplex_active() or (routed is not None and routed()):
-                # The worker may serve another profile. Only trust decisions
-                # made in this runtime, never the worker's resolver settings.
-                return all(t.get("write_scope") == "single_vault"
-                           and t.get("scope_runtime") == _SYNTH_RUNTIME_ID for t in fallback)
+                # The worker may serve another profile. The originating turn's
+                # durable decision survives restart; unmarked records do not prove it.
+                return all(t.get("write_scope") == "single_vault" for t in fallback)
         if _profile_scoped_vault_resolver_spec() is not None:
             return False
     except Exception:
