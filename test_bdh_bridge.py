@@ -2464,7 +2464,8 @@ def test_session_binding_reuses_resolved_scope_and_rejects_changes(monkeypatch):
     assert len(calls) == 2
 
 
-def test_static_scope_binding_reuses_vault_before_profile_default(monkeypatch):
+@pytest.mark.parametrize("scope", [{"project_id": "client-a"}, {"vault_id": "client-a"}])
+def test_ordinary_binding_rejects_conflicting_profile_default(monkeypatch, scope):
     _set_scope_map(monkeypatch, {"project:client-a": "client-a"})
     monkeypatch.setenv("BDH_VAULT_ID", "core")
     calls = []
@@ -2474,16 +2475,17 @@ def test_static_scope_binding_reuses_vault_before_profile_default(monkeypatch):
         lambda *args, **kwargs: calls.append(kwargs) or {"response": ""},
     )
     common = {
-        "session_id": "static-binding-default",
+        "session_id": "static-binding-default-" + next(iter(scope)),
         "platform": "discord",
         "sender_id": "user-1",
         "user_message": "Explain this project architecture in detail?",
     }
 
-    bridge._on_pre_llm_call(**common, turn_id=1, project_id="client-a")
+    bridge._on_pre_llm_call(**common, turn_id=1, **scope)
     bridge._on_pre_llm_call(**common, turn_id=2)
 
-    assert [call["vault_id"] for call in calls] == ["client-a", "client-a"]
+    assert [call["vault_id"] for call in calls] == ["client-a"]
+    assert bridge._turn_states[(common["session_id"], "2")]["scope_error"]
 
 
 def test_async_write_reuses_scope_captured_by_pre_hook(monkeypatch):
@@ -4222,6 +4224,33 @@ def test_client_command_refuses_conflicting_post_scope(monkeypatch, fields):
     assert writes == []
     assert sid not in bridge._session_buffers
     assert (sid, "1") not in bridge._turn_states
+
+
+@pytest.mark.parametrize("boundary", ["reset", "finalize"])
+@pytest.mark.parametrize("turn_id", [None, 1])
+def test_client_command_revoked_during_first_registry_lookup(monkeypatch, boundary, turn_id):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    sid = f"lost-reservation-{boundary}-{turn_id}"
+    requests, writes, lookups = [], [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+
+    def registry():
+        lookups.append(sid)
+        if boundary == "reset":
+            bridge._on_session_reset(old_session_id=sid)
+        else:
+            bridge._on_session_finalize(session_id=sid)
+        return {"vault-a"}
+
+    monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", registry)
+    bridge._on_pre_llm_call(session_id=sid, turn_id=turn_id,
+                            user_message="client:a Explain the queue implementation?")
+    bridge._on_post_api_request(session_id=sid, turn_id=turn_id, finish_reason="stop",
+                                assistant_message=types.SimpleNamespace(content="private answer"))
+    assert lookups == [sid]
+    assert requests == writes == []
+    assert sid not in bridge._session_scope_bindings
 
 
 @pytest.mark.parametrize("phase", ["rewrite", "answer", "context-only"])

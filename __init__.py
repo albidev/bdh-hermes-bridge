@@ -1442,21 +1442,11 @@ def _bind_session_scope_locked(kwargs, resolution, *, expected_binding=None):
                 if not _resolver_binding_matches(existing, current):
                     return _client_command_error("session has a new unresolved scope")
                 resolution = {**resolution, "command_client_id": command_id}
-            unscoped_fallback = (
-                not resolution.get("error")
-                and not resolution.get("scoped")
-                and resolution.get("scope_key") is None
-            )
-            if resolution.get("resolver_abstained") or unscoped_fallback:
+            if resolution.get("resolver_abstained"):
                 explicit, identity = _scope_candidates(kwargs)
                 if existing.get("resolver_binding") is not None:
-                    current_binding = resolution.get("resolver_binding")
-                    if current_binding is None:
-                        current_binding = _vault_resolver_binding_context(
-                            _vault_resolver_input(kwargs)
-                        )
                     matches = _resolver_binding_matches(
-                        existing, current_binding
+                        existing, resolution.get("resolver_binding")
                     )
                 elif explicit or identity:
                     matches = existing.get("scope_key") in explicit + identity
@@ -1515,10 +1505,16 @@ def _bind_session_scope_locked(kwargs, resolution, *, expected_binding=None):
 
 
 def _forget_session_scope(session_id):
-    """Release a session's scope binding at its lifecycle boundary."""
+    """Revoke the binding and any unpublished or unconsumed turns together."""
     if session_id:
+        sid = str(session_id)
         with _bdh_state_lock:
-            _session_scope_bindings.pop(str(session_id), None)
+            _session_scope_bindings.pop(sid, None)
+            # The first registry lookup may be in flight before a binding
+            # exists. Removing its reservation prevents late publication.
+            for key in list(_turn_states):
+                if (key[0] if isinstance(key, tuple) else key) == sid:
+                    _turn_states.pop(key, None)
 
 
 def _vault_id_from_hook(kwargs):
@@ -1916,8 +1912,8 @@ def _on_session_finalize(**kwargs):
     try:
         session_id = kwargs.get("session_id")
         if session_id:
-            _flush_session_synthesis(session_id)
             _forget_session_scope(session_id)
+            _flush_session_synthesis(session_id)
     except Exception as e:
         logger.debug(f"[bdh-bridge] on_session_finalize error: {e}")
 
@@ -1927,8 +1923,8 @@ def _on_session_reset(**kwargs):
     try:
         old_session_id = kwargs.get("old_session_id")
         if old_session_id:
-            _flush_session_synthesis(old_session_id)
             _forget_session_scope(old_session_id)
+            _flush_session_synthesis(old_session_id)
     except Exception as e:
         logger.debug(f"[bdh-bridge] on_session_reset error: {e}")
 
