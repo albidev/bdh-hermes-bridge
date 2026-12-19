@@ -4452,9 +4452,33 @@ def test_client_command_blacklist_checks_raw_and_stripped_prompt(monkeypatch, ru
     assert sid not in bridge._session_scope_bindings
 
 
-def test_client_command_preserves_prose_after_split_url():
-    parts = ["> client:a Check https://", "client:8443/health", "Then read the status."]
-    assert bridge.client_command.without_selector(parts, "a") == "Check https://client:8443/health Then read the status."
+@pytest.mark.parametrize("task", [None, "task-a"])
+def test_client_command_session_metadata_never_supplies_authority(monkeypatch, task):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw["vault_id"]))
+    sid = f"metadata-session-{task}"
+    common = {"task_id": task, "turn_id": 1}
+    prompt = "client:a Explain the queue implementation?"
+    reply = {"finish_reason": "stop", "assistant_message": types.SimpleNamespace(content="private answer")}
+    bridge._on_pre_llm_call(**common, metadata={"session_id": sid}, user_message=prompt)
+    bridge._on_post_api_request(**common, metadata={"session_id": "other"}, **reply)
+    assert requests == writes == []
+    bridge._on_pre_llm_call(**common, session_id=sid, metadata={"session_id": sid}, user_message=prompt)
+    assert requests[-1][1]["vault_id"] == "vault-a"
+    bridge._on_post_api_request(**common, session_id=sid, metadata={"session_id": "other"}, **reply)
+    requests.clear()
+    bridge._on_pre_llm_call(**common, metadata={"session_id": sid}, user_message="Explain the retry policy?")
+    bridge._on_post_api_request(**common, metadata={"session_id": sid}, **reply)
+    assert requests == writes == []
+
+
+@pytest.mark.parametrize("prose", ["Done.", "Then read the status."])
+def test_client_command_preserves_prose_after_split_url(prose):
+    parts = ["> client:a Check https://", "client:8443/health", prose]
+    assert bridge.client_command.without_selector(parts, "a") == f"Check https://client:8443/health {prose}"
 
 
 def test_client_command_preserves_boundary_between_url_and_selector():

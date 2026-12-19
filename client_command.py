@@ -117,14 +117,18 @@ def without_selector(parts, client_id=None):
     # Splitting a URL at its authority can turn a hostname into a standalone
     # selector. Reassemble the URL before looking for generated echoes.
     for url in re.finditer(r"(https?://client:[0-9]+)(?:[/?#][^\s<>\"`]*)?", compact, re.IGNORECASE):
+        rejoined = False
         for pos in range(url.start() + 1, url.end()):
-            # A complete authority and path followed by a new prose block
-            # need a separator, even when the previous block ends mid-line.
-            if pos > url.end(1) and pos in prose_starts:
+            if pos not in boundaries:
+                continue
+            # Once the URL has been rejoined, prefer the normal separator
+            # for the next block rather than swallowing adjacent prose.
+            if pos > url.end(1) and (rejoined or pos in prose_starts):
                 break
-            if pos in boundaries and compact.startswith(prefix, pos) and compact[pos-2:pos] != "//":
+            if compact.startswith(prefix, pos) and compact[pos-2:pos] != "//":
                 break
             boundaries.discard(pos)
+            rejoined = True
     rendered = []
     offset = 0
     for part in parts:

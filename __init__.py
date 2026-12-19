@@ -1536,6 +1536,18 @@ def _vault_id_from_hook(kwargs):
     return resolution.get("vault_id") if not resolution.get("error") else None
 
 
+def _session_identity_conflicts(kwargs):
+    """Metadata can veto an identity, never establish one on its own."""
+    sid = kwargs.get("session_id")
+    metadata = kwargs.get("metadata")
+    other = metadata.get("session_id") if isinstance(metadata, dict) else None
+    if other is not None and (not sid or type(other) is not type(sid) or other != sid):
+        return True
+    if isinstance(sid, str):
+        return sid != sid.strip()
+    return sid is not None and type(sid) is not int
+
+
 def _turn_state_key(kwargs):
     """Return a turn-aware state key, falling back to the session identifier."""
     session_key = _turn_key(kwargs)
@@ -2538,6 +2550,9 @@ def _on_pre_llm_call(**kwargs):
         command_present, command_client_id, msg, command_error = client_command.parse_client_command(
             original_msg
         )
+        if _session_identity_conflicts(kwargs) or (command_present and not sid):
+            logger.warning("[bdh-bridge] missing or conflicting session identity")
+            return None
         # Scope resolution itself can contact the registry. Leave the slot
         # unvalidated even if the post-hook omits the original source.
         if _is_cron_source(kwargs) and not _cron_has_bdh_opt_in(msg):
@@ -2773,6 +2788,8 @@ def _on_post_api_request(**kwargs):
         # Consume state before any return path so missing/aborted responses do
         # not leave cross-turn state behind.
         turn_state = _pop_turn_state(kwargs)
+        if _session_identity_conflicts(kwargs):
+            return
         if turn_state and turn_state.get("scope_error"):
             logger.warning(
                 "[bdh-bridge] write skipped — client/project scope unresolved"

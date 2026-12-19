@@ -220,6 +220,9 @@ vault blocks the turn. Supply map fields as unpadded strings. Stable IDs
 such as `parent_session_id` and `sender_id` must match the binding exactly
 when supplied, whether in hook fields or metadata.
 
+Commands require a top-level `session_id` in both hooks. A `task_id` cannot
+replace it. A session ID in metadata must match the top-level ID; metadata
+alone cannot authorize a session or trigger fallback to the default vault.
 For overlapping requests in one session, pass a distinct `turn_id` to both
 hooks for each request. Without it, the bridge has only one pending slot per
 session and the caller must serialize turns. Starting a new turn revokes the
