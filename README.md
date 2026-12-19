@@ -214,8 +214,10 @@ Any other result, import/configuration error, or exception fails closed and is
 logged. Explicit vault fields and unique scope-map matches bypass the resolver;
 an ambiguous/conflicting map does not invoke it. A resolver selection is bound
 to the session and reused for automatic retrieval, per-turn writes, and session
-synthesis. Later conflicting selections are rejected; an abstention reuses an
-existing binding before considering the profile default.
+synthesis. Later conflicting selections and new unresolved scope identifiers
+are rejected. An abstention reuses an existing binding only when current stable
+identifiers are absent or agree with its recorded context; otherwise the
+built-in fail-closed result is preserved.
 
 The resolver runs synchronously on the turn path. Treat the configured module
 as executable trusted code and keep it fast/non-blocking; use a local or cached
