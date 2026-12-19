@@ -229,6 +229,7 @@ _session_buffer_store = None
 # turn. This prevents a later hook with missing or changed metadata from
 # silently switching vaults mid-session.
 _session_scope_bindings = {}  # session_id -> {vault_id, scope_key}
+_pending_client_commands = {}  # session_id -> initial validation reservation, never authority
 _AUTO_RETRIEVAL_MIN_SCORE = 0.30
 
 
@@ -1510,6 +1511,7 @@ def _forget_session_scope(session_id):
         sid = str(session_id)
         with _bdh_state_lock:
             _session_scope_bindings.pop(sid, None)
+            _pending_client_commands.pop(sid, None)
             # The first registry lookup may be in flight before a binding
             # exists. Removing its reservation prevents late publication.
             for key in list(_turn_states):
@@ -2486,11 +2488,13 @@ def _on_pre_llm_call(**kwargs):
     are independent. On any LLM failure, it falls back to the mechanical gate
     + raw user message.
     """
+    pending_sid = None
     try:
         # A new user turn starts here. Clear the previous debug marker so the
         # tag cannot leak into the next answer in a long-lived session.
         key = _turn_key(kwargs)
         sid = kwargs.get("session_id")
+        original_msg = kwargs.get("user_message", "")
         reservation = binding = None
         if key is not None:
             state_key = _turn_state_key(kwargs)
@@ -2503,8 +2507,17 @@ def _on_pre_llm_call(**kwargs):
                 _turn_states[state_key] = reservation
                 _cleanup_turn_states_locked(reservation["created_at"])
                 binding = _session_scope_bindings.get(str(sid)) if sid else None
+                if sid and not (binding and binding.get("command_client_id")):
+                    # A second turn may arrive before the first selector is
+                    # visible in history. Veto fallback without holding the
+                    # state lock across map reads or the registry request.
+                    if str(sid) in _pending_client_commands:
+                        reservation["scope_error"] = "client command validation in progress"
+                        return None
+                    if isinstance(original_msg, str) and client_command.has_client_prefix(original_msg):
+                        pending_sid = str(sid)
+                        _pending_client_commands[pending_sid] = reservation
 
-        original_msg = kwargs.get("user_message", "")
         if not isinstance(original_msg, str) or not original_msg.strip():
             return None
         command_present, command_client_id, msg, command_error = client_command.parse_client_command(
@@ -2720,6 +2733,12 @@ def _on_pre_llm_call(**kwargs):
         logger.debug("[bdh-bridge] automatic retrieval: below relevance threshold")
     except Exception as e:
         logger.debug(f"[bdh-bridge] pre_llm_call error: {e}")
+    finally:
+        if pending_sid is not None:
+            with _bdh_state_lock:
+                # Reset may already have started a new validation for this ID.
+                if _pending_client_commands.get(pending_sid) is reservation:
+                    _pending_client_commands.pop(pending_sid)
     return None
 
 

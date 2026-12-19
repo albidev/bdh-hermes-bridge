@@ -4253,6 +4253,36 @@ def test_client_command_revoked_during_first_registry_lookup(monkeypatch, bounda
     assert sid not in bridge._session_scope_bindings
 
 
+@pytest.mark.parametrize("prefix", ["", "client:b "])
+def test_pending_client_command_blocks_overlapping_turn(monkeypatch, prefix):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "client:b": "vault-b"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    sid = f"pending-command-{bool(prefix)}"
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["core", "vault-a", "vault-b"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    registry = bridge._bdh_vault_registry_ids
+
+    def interleave():
+        monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", registry)
+        bridge._on_pre_llm_call(session_id=sid, turn_id=2,
+                                user_message=prefix + "Explain the private deployment schedule?")
+        return registry()
+
+    monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", interleave)
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1,
+                            user_message="client:a Explain the queue implementation?")
+    bridge._on_post_api_request(session_id=sid, turn_id=2, finish_reason="stop",
+                                assistant_message=types.SimpleNamespace(content="private answer"))
+    assert writes == []
+    bridge._on_pre_llm_call(session_id=sid, turn_id=3,
+                            user_message="Explain the queue retry policy?")
+    assert [path for path, _, _ in requests] == ["/api/vaults", "/api/query"] * 2
+    assert [body["vault_id"] for path, body, _ in requests if path == "/api/query"] == [
+        "vault-a", "vault-a",
+    ]
+
+
 @pytest.mark.parametrize("phase", ["rewrite", "answer", "context-only"])
 def test_client_command_revoked_during_hook_cannot_dispatch(monkeypatch, phase):
     _enable_synth(monkeypatch, min_turns=1)
