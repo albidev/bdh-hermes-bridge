@@ -114,7 +114,9 @@ def without_selector(parts, client_id=None):
     # Splitting a URL at its authority can turn a hostname into a standalone
     # selector. Only repair the authority, never guess whether the next
     # text block continues a path or begins a new word.
-    for url in re.finditer(r"https?://client:[0-9]+[/?#]?", compact, re.IGNORECASE):
+    # A port digit may instead start a new block (e.g. "200 OK"). Only
+    # extend across more digits when a URL delimiter confirms the port.
+    for url in re.finditer(r"https?://client:(?:[0-9]{1,5}[/?#]|[0-9])", compact, re.IGNORECASE):
         boundaries.difference_update(range(url.start() + 1, url.end()))
     rendered = []
     offset = 0

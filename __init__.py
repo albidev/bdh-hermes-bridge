@@ -281,7 +281,8 @@ def _start_session_idle_watcher() -> None:
         _session_idle_watcher = SessionIdleWatcher(
             state_path,
             threshold_seconds=threshold,
-            on_idle=lambda session_id: _on_session_idle(session_id=session_id),
+            # The watcher receives canonical string buffer keys, not hook IDs.
+            on_idle=lambda session_id: _flush_session_synthesis(session_id, final=False),
         )
         _session_idle_watcher_stop = _session_idle_watcher.start(
             _bridge_activity_snapshot,
@@ -1522,11 +1523,27 @@ def _command_scope_current_locked(session_id, binding):
     return session_id not in _pending_client_commands and not (current and current.get("command_client_id"))
 
 
+def _client_session_matches_locked(session_id, *, session_key=None):
+    """String keys locate state; the captured identity determines ownership."""
+    sid = str(session_id if session_key is None else session_key)
+    binding = _session_scope_bindings.get(sid)
+    pending = _pending_client_commands.get(sid)
+    if binding and binding.get("command_client_id"):
+        owner = binding["resolver_binding"]["session_id"]
+    elif pending is not None:
+        owner = pending["session_id"]
+    else:
+        return True
+    return type(owner) is type(session_id) and owner == session_id
+
+
 def _forget_session_scope(session_id):
     """Revoke the binding and any unpublished or unconsumed turns together."""
     if session_id:
         sid = str(session_id)
         with _bdh_state_lock:
+            if not _client_session_matches_locked(session_id):
+                return False
             _session_scope_bindings.pop(sid, None)
             _pending_client_commands.pop(sid, None)
             # The first registry lookup may be in flight before a binding
@@ -1534,6 +1551,7 @@ def _forget_session_scope(session_id):
             for key in list(_turn_states):
                 if (key[0] if isinstance(key, tuple) else key) == sid:
                     _turn_states.pop(key, None)
+            return True
 
 
 def _vault_id_from_hook(kwargs):
@@ -1542,11 +1560,11 @@ def _vault_id_from_hook(kwargs):
     return resolution.get("vault_id") if not resolution.get("error") else None
 
 
-def _session_identity_conflicts(kwargs):
+def _session_identity_conflicts(kwargs, field="session_id"):
     """Metadata can veto an identity, never establish one on its own."""
-    sid = kwargs.get("session_id")
+    sid = kwargs.get(field)
     metadata = kwargs.get("metadata")
-    other = metadata.get("session_id") if isinstance(metadata, dict) else None
+    other = metadata.get(field) if isinstance(metadata, dict) else None
     if other is not None and (not sid or type(other) is not type(sid) or other != sid):
         return True
     if isinstance(sid, str):
@@ -1656,6 +1674,8 @@ def _pop_turn_state(kwargs):
         return None
     with _bdh_state_lock:
         _cleanup_turn_states_locked(time.time())
+        if not _client_session_matches_locked(kwargs.get("session_id"), session_key=_turn_key(kwargs)):
+            return None
         state = _turn_states.pop(key, None)
         if state and state.get("command_client_id"):
             # A post-hook must belong to the same live binding, not a
@@ -1946,8 +1966,7 @@ def _on_session_finalize(**kwargs):
     """
     try:
         session_id = kwargs.get("session_id")
-        if session_id:
-            _forget_session_scope(session_id)
+        if session_id and not _session_identity_conflicts(kwargs) and _forget_session_scope(session_id):
             _flush_session_synthesis(session_id)
     except Exception as e:
         logger.debug(f"[bdh-bridge] on_session_finalize error: {e}")
@@ -1957,8 +1976,8 @@ def _on_session_reset(**kwargs):
     """Flush synthesis for the old identity when Hermes replaces a session."""
     try:
         old_session_id = kwargs.get("old_session_id")
-        if old_session_id:
-            _forget_session_scope(old_session_id)
+        if (old_session_id and not _session_identity_conflicts(kwargs, "old_session_id")
+                and _forget_session_scope(old_session_id)):
             _flush_session_synthesis(old_session_id)
     except Exception as e:
         logger.debug(f"[bdh-bridge] on_session_reset error: {e}")
@@ -1975,7 +1994,10 @@ def _on_session_idle(**kwargs):
     """
     try:
         session_id = kwargs.get("session_id")
-        if session_id:
+        if session_id and not _session_identity_conflicts(kwargs):
+            with _bdh_state_lock:
+                if not _client_session_matches_locked(session_id):
+                    return
             _flush_session_synthesis(session_id, final=False)
     except Exception as e:
         logger.debug(f"[bdh-bridge] on_session_idle error: {e}")
@@ -2535,6 +2557,8 @@ def _on_pre_llm_call(**kwargs):
             # I/O. A late result must not overwrite a newer turn on this key.
             reservation = {"created_at": time.time(), "scope_error": "scope not validated"}
             with _bdh_state_lock:
+                if not _client_session_matches_locked(sid, session_key=key):
+                    return None
                 _bdh_used_sessions.discard(str(key))
                 _turn_states.pop(state_key, None)
                 _turn_states[state_key] = reservation
@@ -2549,6 +2573,7 @@ def _on_pre_llm_call(**kwargs):
                         return None
                     if isinstance(original_msg, str) and client_command.has_client_prefix(original_msg):
                         pending_sid = str(sid)
+                        reservation["session_id"] = sid
                         _pending_client_commands[pending_sid] = reservation
 
         if not isinstance(original_msg, str) or not original_msg.strip():
@@ -3103,7 +3128,7 @@ def register(app):
     # v0.7.1: session lifecycle hooks for synthesis flush (issue #14)
     app.register_hook("on_session_finalize", _on_session_finalize)
     app.register_hook("on_session_reset", _on_session_reset)
-    # Bridge-owned watcher calls _on_session_idle directly; no Hermes core idle hook required.
+    # The bridge-owned watcher flushes idle buffers; no Hermes core idle hook required.
     _start_session_idle_watcher()
 
     app.register_tool(

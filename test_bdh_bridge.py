@@ -4495,6 +4495,49 @@ def test_client_command_session_id_type_must_match(monkeypatch, sid, alias):
     assert writes == ["vault-a"]
 
 
+@pytest.mark.parametrize("boundary", ["reset", "finalize", "idle"])
+@pytest.mark.parametrize("pending", [False, True])
+def test_client_command_lifecycle_checks_typed_session(monkeypatch, boundary, pending):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    requests, flushes = [], []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+    monkeypatch.setattr(bridge, "_flush_session_synthesis", lambda sid, **kw: flushes.append(sid))
+    sid = 671
+    registry = bridge._bdh_vault_registry_ids
+
+    def lifecycle(value):
+        if boundary == "reset":
+            bridge._on_session_reset(old_session_id=value)
+        elif boundary == "finalize":
+            bridge._on_session_finalize(session_id=value)
+        else:
+            bridge._on_session_idle(session_id=value)
+
+    def interleave():
+        lifecycle(str(sid))
+        return registry()
+
+    if pending:
+        monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", interleave)
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message="client:a Explain the queue implementation?")
+    monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", registry)
+    if not pending:
+        lifecycle(str(sid))
+    bridge._on_pre_llm_call(session_id=sid, turn_id=2, user_message="Explain the retry policy?")
+    assert [body["vault_id"] for path, body, _ in requests if path == "/api/query"] == ["vault-a"] * 2
+    assert flushes == []
+    lifecycle(sid)
+    assert flushes == [sid]
+    assert (str(sid) in bridge._session_scope_bindings) == (boundary == "idle")
+    bridge._forget_session_scope(sid)
+
+
+def test_client_command_keeps_numeric_prose_after_port():
+    parts = ["See https://client:443", "200 OK is expected."]
+    assert bridge.client_command.without_selector(parts, "a") == " ".join(parts)
+
+
 @pytest.mark.parametrize("split_host", [False, True])
 @pytest.mark.parametrize("prose", ["Done.", "Then read the status."])
 def test_client_command_preserves_prose_after_split_url(prose, split_host):
