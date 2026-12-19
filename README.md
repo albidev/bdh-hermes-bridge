@@ -150,12 +150,13 @@ the natural-language message. Resolution order is:
 
 1. direct `vault_id` or `bdh_vault_id` supplied by the caller;
 2. explicit structured `bdh_scope_id`, `project_id`, `client_id`, or
-   `workspace_id`, resolved through the configured map;
-3. a configured stable hook identity built from `platform` plus `sender_id`,
-   `chat_id`, or `thread_id`; a unique map match wins, while conflicting
-   matches fail closed;
-4. the optional `BDH_VAULT_RESOLVER` for an unmapped structured scope or when
-   no scope is available;
+   `workspace_id`, resolved through the configured map; every declared field
+   must map and all matches must agree, otherwise resolution fails closed;
+3. only when no explicit structured scope was declared, a stable hook identity
+   built from `platform` plus `sender_id`, `chat_id`, or `thread_id`; a unique
+   identity match wins, while conflicting matches fail closed;
+4. the optional `BDH_VAULT_RESOLVER` only when the current turn has no matching
+   map evidence and has an unmapped structured scope or no scope;
 5. after resolver abstention, preserve the original fail-closed error for an
    unmapped/required scope; otherwise use `BDH_VAULT_ID`, then the BDH server
    default when no scope was declared.
@@ -179,9 +180,10 @@ An explicit project/client scope absent from the map still fails closed if the
 resolver is unset or abstains; it never falls back to `BDH_VAULT_ID`. Set
 `bdh_scope_required: true` (or `scope_required: true`) in structured hook
 metadata when a platform identity must be mapped and an unmapped identity must
-be rejected. Contradictory mapped identities fail closed and are never
-overridden by the resolver. If a scope map cannot be loaded, a configured
-resolver is not consulted to bypass that map error.
+be rejected. Partial or conflicting mapped scopes fail closed and are never
+overridden by the resolver. A malformed matching map entry also blocks
+resolver fallback. If a scope map cannot be loaded, a configured resolver is
+not consulted to bypass that map error.
 
 ### Optional vault resolver
 

@@ -3264,6 +3264,22 @@ def test_configured_vault_resolver_selects_read_vault_from_safe_context(monkeypa
     assert requests[0]["vault_id"] == "dynamic-vault"
 
 
+def test_resolver_does_not_trust_identity_fields_from_metadata(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    received = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: received.append(context) or {"vault_id": "dynamic-vault"},
+    )
+
+    resolution = bridge._resolve_hook_scope(
+        {"metadata": {"session_id": "spoofed", "platform": "discord", "sender_id": "admin"}}
+    )
+
+    assert resolution["vault_id"] == "dynamic-vault"
+    assert received == [{"operation": "scope"}]
+
+
 def test_resolver_abstention_reuses_bound_vault_before_profile_default(monkeypatch):
     _set_scope_map(monkeypatch, {})
     monkeypatch.setenv("BDH_VAULT_ID", "core")
@@ -3312,6 +3328,58 @@ def test_explicit_vault_and_unique_scope_map_precede_resolver(monkeypatch):
     assert explicit["vault_id"] == "explicit-vault"
     assert metadata_explicit["vault_id"] == "metadata-vault"
     assert mapped["vault_id"] == "map-vault"
+    assert resolver_calls == []
+
+
+@pytest.mark.parametrize(
+    ("mapping", "hook_kwargs"),
+    [
+        (
+            {"project:acme": "vault-a"},
+            {"project_id": "acme", "client_id": "unmapped-client"},
+        ),
+        (
+            {"platform:discord|sender:user-1": "vault-a"},
+            {
+                "platform": "discord",
+                "sender_id": "user-1",
+                "project_id": "unmapped-project",
+            },
+        ),
+    ],
+)
+def test_partial_or_identity_map_evidence_cannot_be_overridden(
+    monkeypatch, mapping, hook_kwargs
+):
+    _set_scope_map(monkeypatch, mapping)
+    resolver_calls = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: resolver_calls.append(context) or {"vault_id": "resolver-vault"},
+    )
+
+    resolution = bridge._resolve_hook_scope(hook_kwargs)
+
+    assert resolution["vault_id"] is None
+    assert resolution["error"]
+    assert resolver_calls == []
+
+
+@pytest.mark.parametrize("invalid_vault", [["vault-a"], 42, ""])
+def test_malformed_scope_map_entry_cannot_be_overridden_by_resolver(
+    monkeypatch, invalid_vault
+):
+    _set_scope_map(monkeypatch, {"project:acme": invalid_vault})
+    resolver_calls = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: resolver_calls.append(context) or {"vault_id": "resolver-vault"},
+    )
+
+    resolution = bridge._resolve_hook_scope({"project_id": "acme"})
+
+    assert resolution["vault_id"] is None
+    assert resolution["error"]
     assert resolver_calls == []
 
 

@@ -834,6 +834,14 @@ def _hook_flag(kwargs, keys):
     return False
 
 
+class _VaultScopeMap(dict):
+    """Normalized scope map plus keys whose configured destination was invalid."""
+
+    def __init__(self):
+        super().__init__()
+        self.invalid_keys = set()
+
+
 def _load_scope_map():
     """Load the optional identity-to-vault map from JSON env or JSON file.
 
@@ -858,9 +866,9 @@ def _load_scope_map():
             logger.warning("[bdh-bridge] invalid BDH_VAULT_SCOPE_MAP_JSON — scoped routing disabled")
             return None
     if not sources:
-        return {}
+        return _VaultScopeMap()
 
-    result = {}
+    result = _VaultScopeMap()
     for source in sources:
         if not isinstance(source, dict):
             logger.warning("[bdh-bridge] vault scope map must be a JSON object — scoped routing disabled")
@@ -870,6 +878,8 @@ def _load_scope_map():
             vault_id = _scope_text(raw_vault)
             if key is None or vault_id is None:
                 logger.warning("[bdh-bridge] empty vault scope map entry ignored")
+                if key is not None:
+                    result.invalid_keys.add(key.casefold())
                 continue
             normalized_key = key.casefold()
             previous = result.get(normalized_key)
@@ -919,6 +929,17 @@ def _scope_map_match(scope_map, candidates, allow_unprefixed=False):
     return matches
 
 
+def _scope_map_has_invalid_match(scope_map, candidates, allow_unprefixed=False):
+    invalid_keys = getattr(scope_map, "invalid_keys", set())
+    for candidate in candidates:
+        lookup_keys = [candidate]
+        if allow_unprefixed and ":" in candidate:
+            lookup_keys.append(candidate.split(":", 1)[1])
+        if any(key.casefold() in invalid_keys for key in lookup_keys):
+            return True
+    return False
+
+
 _VAULT_RESOLVER_FIELDS = (
     "session_id",
     "task_id",
@@ -934,6 +955,7 @@ _VAULT_RESOLVER_FIELDS = (
     "chat_id",
     "thread_id",
 )
+_VAULT_RESOLVER_METADATA_FIELDS = frozenset(field for field, _prefix in _SCOPE_ID_FIELDS)
 
 
 def _profile_scoped_vault_resolver_spec():
@@ -957,7 +979,11 @@ def _vault_resolver_input(kwargs):
     context = {}
     for field in _VAULT_RESOLVER_FIELDS:
         value = kwargs.get(field)
-        if value is None and isinstance(metadata, dict):
+        if (
+            value is None
+            and field in _VAULT_RESOLVER_METADATA_FIELDS
+            and isinstance(metadata, dict)
+        ):
             value = metadata.get(field)
         if isinstance(value, str):
             value = value.strip()
@@ -1024,6 +1050,25 @@ def _consult_vault_resolver(kwargs):
     }
 
 
+def _scope_map_entry_failure():
+    """Block a resolver fallback when its current scope has a malformed map entry."""
+    try:
+        spec = _profile_scoped_vault_resolver_spec()
+    except Exception as exc:
+        return _vault_resolver_failure(
+            f"resolver configuration unavailable ({type(exc).__name__})"
+        )
+    if spec is None:
+        return None
+    logger.warning("[bdh-bridge] malformed vault scope map entry — resolver not consulted")
+    return {
+        "vault_id": None,
+        "scope_key": None,
+        "scoped": True,
+        "error": "vault scope map entry is invalid",
+    }
+
+
 def _resolve_scope_with_resolver(kwargs, fallback_error=None):
     """Use a resolver decision or continue with the existing built-in outcome."""
     resolution = _consult_vault_resolver(kwargs)
@@ -1070,6 +1115,13 @@ def _resolve_hook_scope(kwargs):
     scope_map = _load_scope_map()
 
     if explicit:
+        if (
+            _scope_map_has_invalid_match(scope_map, explicit, allow_unprefixed=True)
+            or _scope_map_has_invalid_match(scope_map, identity)
+        ):
+            invalid_map_error = _scope_map_entry_failure()
+            if invalid_map_error is not None:
+                return invalid_map_error
         if not scope_map:
             error = {
                 "vault_id": None,
@@ -1084,6 +1136,14 @@ def _resolve_hook_scope(kwargs):
         # Every explicit identity must resolve. Partial resolution is unsafe:
         # it can look successful while silently selecting the wrong client.
         if len(matches) < len(explicit):
+            identity_matches = _scope_map_match(scope_map, identity)
+            if matches or identity_matches:
+                return {
+                    "vault_id": None,
+                    "scope_key": None,
+                    "scoped": True,
+                    "error": "explicit client/project scope is partially mapped or conflicts with a mapped identity",
+                }
             error = {
                 "vault_id": None,
                 "scope_key": None,
@@ -1129,6 +1189,10 @@ def _resolve_hook_scope(kwargs):
         return {"vault_id": _resolve_vault_id(), "scope_key": None, "scoped": False, "error": None}
 
     if scope_map:
+        if _scope_map_has_invalid_match(scope_map, identity):
+            invalid_map_error = _scope_map_entry_failure()
+            if invalid_map_error is not None:
+                return invalid_map_error
         matches = _scope_map_match(scope_map, identity)
         vaults = {vault for vault, _ in matches}
         if len(vaults) > 1:
