@@ -105,6 +105,64 @@ def test_scoped_synthesis_does_not_guess_legacy_provenance(store, monkeypatch, v
 
 
 @pytest.mark.parametrize("vault_id", [None, "core"])
+def test_scoped_synthesis_multiplex_legacy_drain(store, monkeypatch, vault_id):
+    # Single-vault upgrade: replay the same file with one verified owner, not
+    # the resolver settings of whichever profile triggered the idle callback.
+    from agent import secret_scope
+    old = {"user": "legacy", "assistant": "text", "vault_id": vault_id,
+           "resolved_default": vault_id is None}
+    store.append("s", old)
+    sent = []
+    monkeypatch.setattr(bridge, "_bdh_request", lambda endpoint, data, **kw: sent.append(data))
+    monkeypatch.setattr(secret_scope, "is_multiplex_active", lambda: True)
+    bridge._session_buffers.update(store.all_sessions())
+    bridge._flush_session_synthesis("s", final=False, wait=True)
+    assert not sent and not _pending(store) and store.snapshot("s") == [old]
+    monkeypatch.setattr(secret_scope, "is_multiplex_active", lambda: False)
+    recovered = DurableSessionBuffer(store.path)
+    monkeypatch.setattr(bridge, "_session_buffer_store", recovered)
+    monkeypatch.setattr(bridge, "_session_buffers", recovered.all_sessions())
+    bridge._flush_session_synthesis("s", final=False, wait=True)
+    assert len(sent) == 1 and sent[0].get("vault_id") == vault_id
+    assert "legacy" in sent[0]["user_prompt"]
+
+
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("owner,worker,send", [
+    (None, None, False), ("/profiles/a", "/profiles/a", False),
+    ("/profiles/a", "/profiles/b", True), ("/profiles/a", None, False),
+])
+def test_scoped_synthesis_multiplex_resolver_change(store, monkeypatch, final, owner, worker, send):
+    from agent import secret_scope
+    monkeypatch.setattr(secret_scope, "_MULTIPLEX_ACTIVE", True)
+    monkeypatch.setattr(secret_scope, "current_secret_scope_home", lambda: owner, raising=False)
+    token = secret_scope.set_secret_scope({})
+    try:
+        bridge._remember_turn_state({"session_id": "s"}, "first")
+        bridge._update_turn_state({"session_id": "s"}, "", False, False)
+        bridge._on_post_api_request(session_id="s", finish_reason="stop",
+                                    assistant_message=SimpleNamespace(content="answer"))
+    finally:
+        secret_scope.reset_secret_scope(token)
+    bridge._session_buffers.clear()
+    bridge._session_buffers.update(store.all_sessions())
+    assert store.snapshot("s")[0]["write_scope"] == "single_vault"
+    assert "/profiles/" not in store.path.read_text()
+    monkeypatch.setattr(secret_scope, "current_secret_scope_home", lambda: worker)
+    sent = []
+    monkeypatch.setattr(bridge, "_bdh_request", lambda endpoint, data, **kw: sent.append(data))
+    token = secret_scope.set_secret_scope({"BDH_VAULT_RESOLVER": "example:resolve"})
+    try:
+        bridge._flush_session_synthesis("s", final=final, wait=True)
+    finally:
+        secret_scope.reset_secret_scope(token)
+    if send:
+        assert len(sent) == 1 and "vault_id" not in sent[0]
+    else:
+        assert not sent and not _pending(store) and store.snapshot("s")
+
+
+@pytest.mark.parametrize("vault_id", [None, "core"])
 @pytest.mark.parametrize("continued", [False, True])
 def test_scoped_synthesis_single_profile_upgrade(store, monkeypatch, vault_id, continued):
     old = {"user": "legacy", "assistant": "text", "vault_id": vault_id}

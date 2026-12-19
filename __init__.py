@@ -998,6 +998,18 @@ def _profile_scoped_vault_resolver_spec():
     return value
 
 
+def _synthesis_profile_stamp():
+    """Compare Hermes profile identities without recording paths or credentials."""
+    try:
+        from agent.secret_scope import current_secret_scope_home
+        home = current_secret_scope_home()
+        if home:
+            return hashlib.sha256(os.fsencode(Path(home).resolve())).hexdigest()
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        pass  # Older Hermes or no reliable profile identity.
+    return None
+
+
 def _scope_map_configured():
     # An empty object or unreadable file must not enable single-vault writes.
     return bool(os.environ.get("BDH_VAULT_SCOPE_MAP_FILE", "").strip()
@@ -1637,6 +1649,7 @@ def _remember_turn_state(kwargs, user_message, *, scope_resolution=None, expecte
             "vault_id": resolution.get("vault_id"),
             "vault_resolved": not resolution.get("error"),
             "write_scope": write_scope,
+            "scope_owner": _synthesis_profile_stamp() if write_scope == "single_vault" else None,
             "scope_key": resolution.get("scope_key"),
             "scope_error": resolution.get("error"),
             "command_client_id": resolution.get("command_client_id"),
@@ -1728,7 +1741,7 @@ def _persist_turns_locked(session_id):
 
 def _remember_session_turn(session_id, user_message, assistant_text,
                            vault_id=None, context_only=False, *, write_scope="scoped",
-                           expected_binding=None):
+                           scope_owner=None, expected_binding=None):
     """Append one safe turn and its resolved vault to the session buffer.
 
     ``context_only=False`` means the turn was already written directly to BDH
@@ -1756,6 +1769,8 @@ def _remember_session_turn(session_id, user_message, assistant_text,
             "write_scope": write_scope,
             "context_only": bool(context_only),
         }
+        if scope_owner and write_scope == "single_vault":
+            entry["scope_owner"] = scope_owner
         pending = _unsaved_turns.setdefault(session_id, [])
         pending.append(entry)
         del pending[:-200]
@@ -1823,9 +1838,17 @@ def _synthesis_scope_allowed(turns, vault_id):
         if secret_scope is not None:
             routed = getattr(secret_scope, "serves_routed_profile", None)
             if secret_scope.is_multiplex_active() or (routed is not None and routed()):
-                # The worker may serve another profile. The originating turn's
-                # durable decision survives restart; unmarked records do not prove it.
-                return all(t.get("write_scope") == "single_vault" for t in fallback)
+                # An unbound idle worker has no profile configuration to consult.
+                # A bound resolver can veto fallback, never grant it. Ignore it
+                # only when Hermes positively identifies a different profile.
+                if not all(t.get("write_scope") == "single_vault" for t in fallback):
+                    return False
+                if secret_scope.current_secret_scope() is None and secret_scope.is_multiplex_active():
+                    return True
+                worker = _synthesis_profile_stamp()
+                if worker and all(t.get("scope_owner") and t["scope_owner"] != worker for t in fallback):
+                    return True
+                return _profile_scoped_vault_resolver_spec() is None
         if _profile_scoped_vault_resolver_spec() is not None:
             return False
     except Exception:
@@ -2935,6 +2958,7 @@ def _on_post_api_request(**kwargs):
             _remember_session_turn(
                 session_id, user_message, text, captured_vault_id,
                 context_only=True, write_scope=write_scope,
+                scope_owner=turn_state.get("scope_owner"),
                 expected_binding=turn_state.get("command_binding"),
             )
             logger.info("[bdh-bridge] write skipped — store_candidate=false; retained as context_only")
@@ -2970,7 +2994,7 @@ def _on_post_api_request(**kwargs):
                 vault_id=captured_vault_id, vault_resolved=vault_resolved,
                 on_success=lambda: _remember_session_turn(
                     session_id, user_message, text, captured_vault_id,
-                    write_scope=write_scope,
+                    write_scope=write_scope, scope_owner=turn_state.get("scope_owner"),
                 ),
                 on_complete=(
                     lambda: _session_write_complete(session_id)
