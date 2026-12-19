@@ -4392,6 +4392,83 @@ def test_client_command_preserves_body_block_separators(blocks):
     assert bridge.client_command.without_selector(blocks, "a") == "cli tools"
 
 
+@pytest.mark.parametrize("initial_vault", [None, "vault-a"])
+def test_client_command_cannot_be_inherited_mid_resolution(monkeypatch, initial_vault):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    sid = f"binding-race-{initial_vault}"
+    if initial_vault:
+        bridge._remember_turn_state({"session_id": sid, "turn_id": 0, "vault_id": initial_vault}, "prior")
+    resolve = bridge._resolve_hook_scope
+
+    def interleave(fields, **kwargs):
+        if fields.get("turn_id") == 1:
+            bridge._on_pre_llm_call(session_id=sid, turn_id=2,
+                                    user_message="client:a Explain the queue implementation?")
+        return resolve(fields, **kwargs)
+
+    monkeypatch.setattr(bridge, "_resolve_hook_scope", interleave)
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1,
+                            user_message="What is the ordinary deployment schedule?")
+    assert bridge._turn_states[(sid, "2")]["vault_id"] == "vault-a"
+    assert bridge._turn_states[(sid, "1")]["scope_error"]
+    assert [path for path, _, _ in requests] == ["/api/vaults", "/api/query"]
+
+
+@pytest.mark.parametrize("failure", [UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid"), RuntimeError()])
+def test_client_command_map_failure_revokes_pending_state(monkeypatch, failure):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "client:b": "vault-b"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    sid = f"pending-command-{type(failure).__name__}"
+    bridge._on_pre_llm_call(session_id=sid, user_message="client:a Explain the queue implementation?")
+    assert bridge._turn_states[sid]["vault_id"] == "vault-a"
+    requests.clear()
+
+    def unreadable(*args, **kwargs):
+        raise failure
+
+    with monkeypatch.context() as broken:
+        broken.setenv("BDH_VAULT_SCOPE_MAP_FILE", "synthetic-map.json")
+        broken.setattr(bridge.Path, "read_text", unreadable)
+        bridge._on_pre_llm_call(session_id=sid, user_message="client:b Explain the private deployment?")
+    assert not bridge._turn_states.get(sid, {}).get("vault_resolved")
+    bridge._on_post_api_request(session_id=sid, finish_reason="stop",
+                                assistant_message=type("Message", (), {"content": "private reply"})())
+    assert writes == requests == []
+    assert sid not in bridge._session_buffers
+
+
+def test_client_command_superseded_registry_result_cannot_restore_write_state(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    sid = "superseded-command"
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+
+    def interleave():
+        bridge._on_pre_llm_call(session_id=sid, user_message="client:missing Explain the other queue?")
+        return {"vault-a"}
+
+    monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", interleave)
+    bridge._on_pre_llm_call(session_id=sid, user_message="client:a Explain the queue implementation?")
+    assert bridge._turn_states[sid]["scope_error"]
+    assert sid not in bridge._session_scope_bindings
+    assert requests == []
+
+
+def test_client_command_checks_existing_hook_vault_before_registry(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+    sid = "hook-bound"
+    bridge._remember_turn_state({"session_id": sid, "vault_id": "vault-b"}, "prior")
+    bridge._on_pre_llm_call(session_id=sid, user_message="client:a Explain the queue implementation?")
+    assert bridge._turn_states[sid]["scope_error"]
+    assert requests == []
+
+
 def test_later_conflicting_client_command_cannot_retarget_session(monkeypatch):
     _set_scope_map(
         monkeypatch,

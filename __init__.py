@@ -858,14 +858,14 @@ def _load_scope_map():
     if map_file:
         try:
             sources.append(json.loads(Path(map_file).expanduser().read_text(encoding="utf-8")))
-        except (OSError, json.JSONDecodeError, TypeError):
+        except (OSError, ValueError, TypeError, RuntimeError):
             logger.warning("[bdh-bridge] invalid BDH_VAULT_SCOPE_MAP_FILE — scoped routing disabled")
             return None
     map_json = os.environ.get("BDH_VAULT_SCOPE_MAP_JSON", "").strip()
     if map_json:
         try:
             sources.append(json.loads(map_json))
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             logger.warning("[bdh-bridge] invalid BDH_VAULT_SCOPE_MAP_JSON — scoped routing disabled")
             return None
     if not sources:
@@ -1377,12 +1377,12 @@ def _resolve_client_command_scope(kwargs, client_id, *, binding=None):
 
     resolution = {**resolution, "command_client_id": client_id, "resolver_binding": context}
     # Reject known conflicts locally, then validate the live registry on
-    # every turn. _bind_session_scope rechecks after the unlocked request.
+    # every turn. Recheck the snapshot when publishing the turn state.
     if binding is not None:
         with _bdh_state_lock:
             if (_session_scope_bindings.get(str(kwargs.get("session_id"))) is not binding
                     or mapped_vault_id != binding["vault_id"]
-                    or not _resolver_binding_matches(binding, context)):
+                    or (binding.get("command_client_id") and not _resolver_binding_matches(binding, context))):
                 return scope_kwargs, _client_command_error("bound client scope changed")
 
     registry_ids = _bdh_vault_registry_ids()
@@ -1418,21 +1418,26 @@ def _bdh_vault_registry_ids():
     return ids
 
 
-def _bind_session_scope(kwargs, resolution, *, expected_binding=None):
-    """Bind a resolved scoped vault and reject later cross-vault switches."""
+def _bind_session_scope_locked(kwargs, resolution, *, expected_binding=None):
+    """Bind scope under the same lock as turn publication, after external I/O."""
     session_id = kwargs.get("session_id")
-    if not session_id:
-        return resolution
-    session_id = str(session_id)
-    with _bdh_state_lock:
+    if session_id:
+        session_id = str(session_id)
         existing = _session_scope_bindings.get(session_id)
-        if expected_binding is not None and existing is not expected_binding:
+        # A missing snapshot matters too: an overlapping ordinary turn
+        # must not acquire client authority it never validated.
+        if existing is not expected_binding and (
+            expected_binding is not None or resolution.get("command_client_id")
+            or (existing and existing.get("command_client_id"))
+        ):
             return _client_command_error("client binding changed during resolution")
         if existing:
             if resolution.get("error") and not resolution.get("resolver_abstained"):
                 return resolution
             command_id = existing.get("command_client_id")
             if command_id:
+                if not resolution.get("command_client_id"):
+                    return _client_command_error("client binding requires a validated command scope")
                 current = _command_binding_context(kwargs, command_id, existing["vault_id"])
                 if not _resolver_binding_matches(existing, current):
                     return _client_command_error("session has a new unresolved scope")
@@ -1481,8 +1486,10 @@ def _bind_session_scope(kwargs, resolution, *, expected_binding=None):
                     "error": "session scope changed to a different vault",
                 }
             if resolution.get("command_client_id") and not command_id:
-                existing["command_client_id"] = resolution["command_client_id"]
-                existing["resolver_binding"] = resolution["resolver_binding"]
+                _session_scope_bindings[session_id] = {
+                    **existing, "command_client_id": resolution["command_client_id"],
+                    "resolver_binding": resolution["resolver_binding"],
+                }
             return {
                 **resolution,
                 "vault_id": existing["vault_id"],
@@ -1546,19 +1553,20 @@ def _cleanup_turn_states_locked(now):
             _turn_states.pop(key, None)
 
 
-def _remember_turn_state(kwargs, user_message, *, scope_resolution=None, expected_binding=None):
+def _remember_turn_state(kwargs, user_message, *, scope_resolution=None, expected_binding=None,
+                         reservation=None):
     """Store per-turn write state before pre-hook gating can return early."""
     key = _turn_state_key(kwargs)
     if key is None:
         return None
+    if scope_resolution is None:
+        scope_resolution = _resolve_hook_scope(kwargs)
     now = time.time()
-    resolution = _bind_session_scope(
-        kwargs,
-        scope_resolution if scope_resolution is not None else _resolve_hook_scope(kwargs),
-        expected_binding=expected_binding,
-    )
     with _bdh_state_lock:
         _cleanup_turn_states_locked(now)
+        if reservation is not None and _turn_states.get(key) is not reservation:
+            return {"scope_error": "turn superseded during scope resolution"}
+        resolution = _bind_session_scope_locked(kwargs, scope_resolution, expected_binding=expected_binding)
         _turn_states.pop(key, None)
         state = {
             "created_at": now,
@@ -1582,7 +1590,7 @@ def _remember_turn_state(kwargs, user_message, *, scope_resolution=None, expecte
 
 
 def _update_turn_state(kwargs, rewritten_query, should_retrieve,
-                       store_candidate=None):
+                       store_candidate=None, *, expected_state=None):
     """Attach v2 routing decisions to the state captured for this turn.
 
     ``store_candidate`` defaults to the v1 coupled behavior when omitted, so
@@ -1599,7 +1607,7 @@ def _update_turn_state(kwargs, rewritten_query, should_retrieve,
         return
     with _bdh_state_lock:
         state = _turn_states.get(key)
-        if state is not None:
+        if state is not None and (expected_state is None or state is expected_state):
             state["rewritten_query"] = rewritten_query
             state["should_retrieve"] = should_retrieve
             state["store_candidate"] = store_candidate
@@ -2469,9 +2477,19 @@ def _on_pre_llm_call(**kwargs):
         # A new user turn starts here. Clear the previous debug marker so the
         # tag cannot leak into the next answer in a long-lived session.
         key = _turn_key(kwargs)
+        sid = kwargs.get("session_id")
+        reservation = binding = None
         if key is not None:
+            state_key = _turn_state_key(kwargs)
+            # Revoke any pending write before parsing, map reads or network
+            # I/O. A late result must not overwrite a newer turn on this key.
+            reservation = {"created_at": time.time(), "scope_error": "scope not validated"}
             with _bdh_state_lock:
                 _bdh_used_sessions.discard(str(key))
+                _turn_states.pop(state_key, None)
+                _turn_states[state_key] = reservation
+                _cleanup_turn_states_locked(reservation["created_at"])
+                binding = _session_scope_bindings.get(str(sid)) if sid else None
 
         original_msg = kwargs.get("user_message", "")
         if not isinstance(original_msg, str) or not original_msg.strip():
@@ -2481,17 +2499,13 @@ def _on_pre_llm_call(**kwargs):
         )
         command_scope_resolution = None
         state_kwargs = kwargs
-        sid = kwargs.get("session_id")
-        with _bdh_state_lock:
-            binding = _session_scope_bindings.get(str(sid)) if sid else None
-            expected = binding if binding and binding.get("command_client_id") else None
-        if not command_present and expected is not None:
-            command_client_id = expected["command_client_id"]
+        if not command_present and binding is not None:
+            command_client_id = binding.get("command_client_id")
         if command_error:
             command_scope_resolution = _client_command_error(command_error)
         elif command_client_id is not None:
             state_kwargs, command_scope_resolution = _resolve_client_command_scope(
-                kwargs, command_client_id, binding=expected,
+                kwargs, command_client_id, binding=binding,
             )
         else:
             # A transcript can veto fallback after a restart, never authorize
@@ -2503,10 +2517,11 @@ def _on_pre_llm_call(**kwargs):
             ):
                 command_scope_resolution = _client_command_error("missing live binding; repeat the client selector")
         turn_state = _remember_turn_state(
-            state_kwargs, msg, scope_resolution=command_scope_resolution, expected_binding=expected
+            state_kwargs, msg, scope_resolution=command_scope_resolution,
+            expected_binding=binding, reservation=reservation,
         )
         if _is_bare_implementation_plan(msg):
-            _update_turn_state(kwargs, "", False, False)
+            _update_turn_state(kwargs, "", False, False, expected_state=turn_state)
             logger.info("[bdh-bridge] query guard: automatic bare plan message skipped")
             return None
         if turn_state is not None:
@@ -2602,7 +2617,7 @@ def _on_pre_llm_call(**kwargs):
                             rewrite_result = dict(rewrite_result, query=msg[:1500])
                             logger.info("[bdh-bridge] query guard: automatic primary bare plan; using original")
                         else:
-                            _update_turn_state(kwargs, "", False, False)
+                            _update_turn_state(kwargs, "", False, False, expected_state=turn_state)
                             logger.info("[bdh-bridge] query guard: automatic primary bare plan; skipped")
                             return None
                     _update_turn_state(
@@ -2610,6 +2625,7 @@ def _on_pre_llm_call(**kwargs):
                         rewrite_result.get("query", ""),
                         should_retrieve,
                         store_candidate,
+                        expected_state=turn_state,
                     )
 
             if rewrite_result is not None:

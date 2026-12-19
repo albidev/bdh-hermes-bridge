@@ -220,6 +220,11 @@ vault blocks the turn. Supply map fields as unpadded strings. Stable IDs
 such as `parent_session_id` and `sender_id` must match the binding exactly
 when supplied, whether in hook fields or metadata.
 
+For overlapping requests in one session, pass a distinct `turn_id` to both
+hooks for each request. Without it, the bridge has only one pending slot per
+session and the caller must serialize turns. Starting a new turn revokes the
+previous slot before reading the map or contacting the registry.
+
 Bindings are in memory. After a restart, repeat the selector before continuing.
 If the supplied user history contains a command but the binding is gone, the
 bridge skips automatic reads and writes until a fresh command is validated.
