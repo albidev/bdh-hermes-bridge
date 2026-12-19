@@ -760,10 +760,13 @@ def _is_prompt_blacklisted(message):
     return False
 
 
-def _is_cron_source(platform=None, source=None):
-    """Return True for Hermes scheduled-agent hook calls."""
-    value = platform or source or ""
-    return str(value).strip().casefold() == "cron"
+def _is_cron_source(kwargs):
+    """A cron marker in either hook carrier vetoes implicit BDH access."""
+    return any(
+        str(carrier.get(field, "")).strip().casefold() == "cron"
+        for carrier in (kwargs, kwargs.get("metadata")) if isinstance(carrier, dict)
+        for field in ("platform", "source")
+    )
 
 
 def _cron_has_bdh_opt_in(message):
@@ -2525,10 +2528,10 @@ def _on_pre_llm_call(**kwargs):
         )
         # Scope resolution itself can contact the registry. Leave the slot
         # unvalidated even if the post-hook omits the original source.
-        if _is_cron_source(kwargs.get("platform"), kwargs.get("source")) and not _cron_has_bdh_opt_in(msg):
+        if _is_cron_source(kwargs) and not _cron_has_bdh_opt_in(msg):
             logger.info("[bdh-bridge] automatic retrieval skipped — cron source is deny-by-default")
             return None
-        if _is_prompt_blacklisted(msg):
+        if _is_prompt_blacklisted(original_msg) or (command_present and _is_prompt_blacklisted(msg)):
             logger.info("[bdh-bridge] automatic retrieval skipped — prompt is blacklisted")
             return None
 
@@ -2802,7 +2805,7 @@ def _on_post_api_request(**kwargs):
         # v0.6.0: cron deny-by-default is enforced at both read and write. Without
         # an explicit opt-in, the write path must be skipped regardless of any
         # previous turn state. This protects the vault from scheduled-agent noise.
-        if _is_cron_source(kwargs.get("platform"), kwargs.get("source")) and not _cron_has_bdh_opt_in(user_message):
+        if _is_cron_source(kwargs) and not _cron_has_bdh_opt_in(user_message):
             logger.info("[bdh-bridge] write skipped — cron source is deny-by-default")
             return
 

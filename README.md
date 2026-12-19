@@ -361,6 +361,10 @@ Hermes passes scheduled-agent calls to plugins with `platform="cron"`. The bridg
 - the policy is enforced at both `pre_llm_call` and `post_api_request`, so it does not depend on prompt wording or the job's loaded skills;
 - an agent cron may opt in explicitly by placing `[BDH:ALLOW-CRON]` in its own prompt.
 
+Either `platform` or `source` identifying a cron in the hook or its metadata
+triggers this policy. Before any registry lookup, the bridge also checks the
+prompt blacklist against both the original command and its stripped request.
+
 The opt-in is intentionally visible and per-job. The default for operational, news, social, watchdog, and maintenance crons is no BDH traffic. The dedicated `no_agent` BDH consolidation script remains independent from this bridge policy.
 
 #### Prompt blacklist

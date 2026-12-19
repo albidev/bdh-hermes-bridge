@@ -4358,6 +4358,52 @@ def test_client_command_checks_isolation_before_registry(monkeypatch, gate):
     assert requests == []
 
 
+@pytest.mark.parametrize("source", [
+    {"platform": "desktop", "source": "cron"},
+    {"metadata": {"platform": "cron"}},
+    {"platform": "desktop", "metadata": {"source": " CRON "}},
+])
+def test_client_command_cron_veto_in_either_hook_carrier(monkeypatch, source):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    sid = f"cron-carrier-{source}"
+    question = "client:a Explain the queue implementation?"
+    bridge._on_pre_llm_call(**source, session_id=sid, user_message=question)
+    assert requests == []
+    assert sid not in bridge._session_scope_bindings
+    bridge._on_pre_llm_call(session_id=sid, user_message=question)
+    assert requests[-1][1]["vault_id"] == "vault-a"
+    bridge._on_post_api_request(**source, session_id=sid, finish_reason="stop",
+                                assistant_message=types.SimpleNamespace(content="private answer"))
+    assert writes == []
+
+
+@pytest.mark.parametrize("rule", [r"re:^client:a\b", r"re:^Explain\b"])
+def test_client_command_blacklist_checks_raw_and_stripped_prompt(monkeypatch, rule):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    monkeypatch.setattr(bridge, "_PROMPT_BLACKLIST_FILE", types.SimpleNamespace(read_text=lambda **kw: rule))
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    sid = f"command-blacklist-{rule}"
+    bridge._on_pre_llm_call(session_id=sid, user_message="client:a Explain the queue implementation?")
+    assert requests == []
+    assert sid not in bridge._session_scope_bindings
+
+
+def test_client_command_preserves_boundary_between_url_and_selector():
+    parts = ["See https://example.org", "client:a answer"]
+    assert bridge.client_command.without_selector(parts, "a") == "See https://example.org answer"
+
+
+@pytest.mark.parametrize("split", [8, 11, 17, 22])
+def test_client_command_preserves_split_url_after_quote(split):
+    url = "https://client:8443/health"
+    parts = ["> client:a Check " + url[:split], url[split:]]
+    assert bridge.client_command.without_selector(parts, "a") == "Check " + url
+
+
 def test_client_command_preserves_urls_in_generated_text(monkeypatch):
     _set_scope_map(monkeypatch, {"client:a": "vault-a"})
     requests, writes = [], []

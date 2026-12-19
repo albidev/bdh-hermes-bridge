@@ -111,6 +111,13 @@ def without_selector(parts, client_id=None):
         if not client_id or compact[first:end].casefold() != client_id.casefold():
             end = first + 1
         boundaries.difference_update(range(match.start() + 1, end))
+    # Splitting a URL at its authority can turn a hostname into a standalone
+    # selector. Reassemble the URL before looking for generated echoes.
+    for url in re.finditer(r"https?://client:[0-9]+(?:[/?#][^\s<>\"`]*)?", compact, re.IGNORECASE):
+        for pos in range(url.start() + 1, url.end()):
+            if pos in boundaries and compact.startswith(prefix, pos) and compact[pos-2:pos] != "//":
+                break
+            boundaries.discard(pos)
     rendered = []
     offset = 0
     for part in parts:
