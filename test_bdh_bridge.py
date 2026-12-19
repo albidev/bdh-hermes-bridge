@@ -4283,6 +4283,66 @@ def test_pending_client_command_blocks_overlapping_turn(monkeypatch, prefix):
     ]
 
 
+@pytest.mark.parametrize("phase", ["resolve", "rewrite", "answer", "context-only"])
+def test_client_command_revokes_earlier_ordinary_turn(monkeypatch, phase):
+    _enable_synth(monkeypatch, min_turns=1)
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw["vault_id"]))
+    sid = f"ordinary-first-{phase}"
+    started, release = threading.Event(), threading.Event()
+    registry = bridge._bdh_vault_registry_ids
+    resolve = bridge._resolve_hook_scope
+
+    def wait_in_registry():
+        started.set()
+        if release.wait(5):
+            return registry()
+
+    worker = threading.Thread(target=bridge._on_pre_llm_call, kwargs={
+        "session_id": sid, "turn_id": 2, "user_message": "client:a Explain the queue implementation?",
+    })
+
+    def overlap():
+        worker.start()
+        started.wait(5)
+
+    def resolve_first(fields, **kw):
+        if phase == "resolve" and fields.get("turn_id") == 1:
+            overlap()
+        return resolve(fields, **kw)
+
+    def rewrite(msg, ctx):
+        if phase == "rewrite" and "ordinary" in msg:
+            overlap()
+        return {"query": msg, "should_retrieve": "ordinary" not in msg or phase in ("resolve", "rewrite"),
+                "store_candidate": phase != "context-only"}
+
+    class Answer:
+        @property
+        def content(self):
+            if phase in ("answer", "context-only"):
+                overlap()
+            return "The private answer."
+
+    monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", wait_in_registry)
+    monkeypatch.setattr(bridge, "_resolve_hook_scope", resolve_first)
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(bridge, "_rewrite_query", rewrite)
+    try:
+        bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message="Explain the ordinary schedule?")
+        bridge._on_post_api_request(session_id=sid, turn_id=1, finish_reason="stop", assistant_message=Answer())
+        assert started.is_set()
+        assert not requests and not writes and not bridge._session_buffers.get(sid)
+    finally:
+        release.set()
+        if worker.ident is not None:
+            worker.join(5)
+    assert [body["vault_id"] for path, body, _ in requests if path == "/api/query"] == ["vault-a"]
+
+
 @pytest.mark.parametrize("phase", ["rewrite", "answer", "context-only"])
 def test_client_command_revoked_during_hook_cannot_dispatch(monkeypatch, phase):
     _enable_synth(monkeypatch, min_turns=1)
@@ -4390,6 +4450,11 @@ def test_client_command_blacklist_checks_raw_and_stripped_prompt(monkeypatch, ru
     bridge._on_pre_llm_call(session_id=sid, user_message="client:a Explain the queue implementation?")
     assert requests == []
     assert sid not in bridge._session_scope_bindings
+
+
+def test_client_command_preserves_prose_after_split_url():
+    parts = ["> client:a Check https://", "client:8443/health", "Then read the status."]
+    assert bridge.client_command.without_selector(parts, "a") == "Check https://client:8443/health Then read the status."
 
 
 def test_client_command_preserves_boundary_between_url_and_selector():

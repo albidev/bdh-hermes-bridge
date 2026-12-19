@@ -1508,6 +1508,14 @@ def _bind_session_scope_locked(kwargs, resolution, *, expected_binding=None):
     return resolution
 
 
+def _command_scope_current_locked(session_id, binding):
+    """Admit only turns validated for the current client scope, including its absence."""
+    current = _session_scope_bindings.get(session_id)
+    if binding is not None:
+        return current is binding
+    return session_id not in _pending_client_commands and not (current and current.get("command_client_id"))
+
+
 def _forget_session_scope(session_id):
     """Revoke the binding and any unpublished or unconsumed turns together."""
     if session_id:
@@ -1567,6 +1575,10 @@ def _remember_turn_state(kwargs, user_message, *, scope_resolution=None, expecte
         _cleanup_turn_states_locked(now)
         if reservation is not None and _turn_states.get(key) is not reservation:
             return {"scope_error": "turn superseded during scope resolution"}
+        sid = kwargs.get("session_id")
+        pending = _pending_client_commands.get(str(sid)) if sid else None
+        if pending is not None and pending is not reservation and not scope_resolution.get("command_client_id"):
+            return {"scope_error": "client command validation in progress"}
         resolution = _bind_session_scope_locked(kwargs, scope_resolution, expected_binding=expected_binding)
         _turn_states.pop(key, None)
         state = {
@@ -1677,7 +1689,7 @@ def _remember_session_turn(session_id, user_message, assistant_text,
         return
     session_id = str(session_id)
     with _bdh_state_lock:
-        if expected_binding is not None and _session_scope_bindings.get(session_id) is not expected_binding:
+        if context_only and not _command_scope_current_locked(session_id, expected_binding):
             return
         # A late callback from a write submitted after the lifecycle boundary
         # must not resurrect a session that was already drained.
@@ -2711,9 +2723,9 @@ def _on_pre_llm_call(**kwargs):
         # A rewrite can outlive a session reset. Admit the read under the
         # lock but never hold it over network I/O or inject a revoked result.
         command_binding = (turn_state or {}).get("command_binding")
-        if command_binding is not None:
+        if sid:
             with _bdh_state_lock:
-                if (_session_scope_bindings.get(str(sid)) is not command_binding
+                if (not _command_scope_current_locked(str(sid), command_binding)
                         or _turn_states.get(state_key) is not turn_state):
                     return None
         result = _bdh_query_sync(
@@ -2727,9 +2739,9 @@ def _on_pre_llm_call(**kwargs):
         )
         context = _format_bdh_context(result) if _has_relevant_bdh_context(result) else ""
         if context:
-            if command_binding is not None:
+            if sid:
                 with _bdh_state_lock:
-                    if (_session_scope_bindings.get(str(sid)) is not command_binding
+                    if (not _command_scope_current_locked(str(sid), command_binding)
                             or _turn_states.get(state_key) is not turn_state):
                         return None
             logger.info("[bdh-bridge] automatic retrieval: context injected")
@@ -2846,10 +2858,10 @@ def _on_post_api_request(**kwargs):
         # Admission and pending-write registration are one decision. A
         # reset after admission drains the write against its captured vault.
         binding = turn_state.get("command_binding")
-        if pending_registered or binding is not None:
+        if session_id:
             with _bdh_state_lock:
                 session_id = str(session_id)
-                if binding is not None and _session_scope_bindings.get(session_id) is not binding:
+                if not _command_scope_current_locked(session_id, binding):
                     return
                 if pending_registered:
                     _session_pending_writes[session_id] = (
