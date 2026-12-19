@@ -919,6 +919,137 @@ def _scope_map_match(scope_map, candidates, allow_unprefixed=False):
     return matches
 
 
+_VAULT_RESOLVER_FIELDS = (
+    "session_id",
+    "task_id",
+    "turn_id",
+    "platform",
+    "sender_id",
+    "parent_session_id",
+    "is_first_turn",
+    "project_id",
+    "client_id",
+    "workspace_id",
+    "bdh_scope_id",
+    "chat_id",
+    "thread_id",
+)
+
+
+def _profile_scoped_vault_resolver_spec():
+    """Read the optional resolver spec from the active Hermes profile scope."""
+    try:
+        from agent.secret_scope import get_secret
+    except ImportError:
+        value = os.environ.get("BDH_VAULT_RESOLVER")
+    else:
+        value = get_secret("BDH_VAULT_RESOLVER", "")
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return value
+
+
+def _vault_resolver_input(kwargs):
+    """Build the resolver's allowlisted, message-free hook context."""
+    metadata = kwargs.get("metadata")
+    context = {}
+    for field in _VAULT_RESOLVER_FIELDS:
+        value = kwargs.get(field)
+        if value is None and isinstance(metadata, dict):
+            value = metadata.get(field)
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                continue
+        elif not isinstance(value, (bool, int, float)):
+            continue
+        context[field] = value
+    context["operation"] = "scope"
+    return context
+
+
+def _vault_resolver_failure(reason):
+    reason = " ".join(str(reason).split())[:300] or "resolver failed"
+    logger.warning("[bdh-bridge] vault resolver failed closed: %s", reason)
+    return {
+        "vault_id": None,
+        "scope_key": "resolver",
+        "scoped": True,
+        "error": reason,
+    }
+
+
+def _consult_vault_resolver(kwargs):
+    """Consult the optional resolver once, without importing it when unset."""
+    try:
+        spec = _profile_scoped_vault_resolver_spec()
+    except Exception as exc:
+        return _vault_resolver_failure(
+            f"resolver configuration unavailable ({type(exc).__name__})"
+        )
+    if spec is None:
+        return None
+
+    try:
+        import importlib
+
+        package_module = sys.modules.get(__package__) if __package__ else None
+        if getattr(package_module, "__path__", None):
+            module_name = f"{__package__}.vault_resolver_loader"
+        else:
+            module_name = "vault_resolver_loader"
+        resolver_module = importlib.import_module(module_name)
+        result = resolver_module.invoke_vault_resolver(spec, _vault_resolver_input(kwargs))
+    except Exception as exc:
+        return _vault_resolver_failure(exc)
+
+    if result is None:
+        return {"abstained": True}
+    if result.get("error") is not None:
+        reason = result["error"]
+        logger.warning("[bdh-bridge] vault resolver denied scope: %s", reason)
+        return {
+            "vault_id": None,
+            "scope_key": "resolver",
+            "scoped": True,
+            "error": reason,
+        }
+    return {
+        "vault_id": result["vault_id"],
+        "scope_key": "resolver",
+        "scoped": True,
+        "error": None,
+    }
+
+
+def _resolve_scope_with_resolver(kwargs, fallback_error=None):
+    """Use a resolver decision or continue with the existing built-in outcome."""
+    resolution = _consult_vault_resolver(kwargs)
+    if resolution is None:
+        if fallback_error is not None:
+            return fallback_error
+        return {
+            "vault_id": _resolve_vault_id(),
+            "scope_key": None,
+            "scoped": False,
+            "error": None,
+        }
+    if resolution.get("abstained"):
+        if fallback_error is not None:
+            return fallback_error
+        fallback = {
+            "vault_id": _resolve_vault_id(),
+            "scope_key": None,
+            "scoped": False,
+            "error": None,
+            "resolver_abstained": True,
+        }
+        return fallback
+    return resolution
+
+
 def _resolve_hook_scope(kwargs):
     """Resolve hook scope with explicit, deterministic, fail-closed semantics."""
     # A directly supplied vault remains the highest-precedence compatibility
@@ -940,22 +1071,26 @@ def _resolve_hook_scope(kwargs):
 
     if explicit:
         if not scope_map:
-            return {
+            error = {
                 "vault_id": None,
                 "scope_key": None,
                 "scoped": True,
                 "error": "explicit client/project scope is not configured",
             }
+            if scope_map is None:
+                return error
+            return _resolve_scope_with_resolver(kwargs, error)
         matches = _scope_map_match(scope_map, explicit, allow_unprefixed=True)
         # Every explicit identity must resolve. Partial resolution is unsafe:
         # it can look successful while silently selecting the wrong client.
         if len(matches) < len(explicit):
-            return {
+            error = {
                 "vault_id": None,
                 "scope_key": None,
                 "scoped": True,
                 "error": "explicit client/project scope is not configured",
             }
+            return _resolve_scope_with_resolver(kwargs, error)
         vaults = {vault for vault, _ in matches}
         if len(vaults) != 1:
             return {
@@ -966,6 +1101,32 @@ def _resolve_hook_scope(kwargs):
             }
         vault_id = next(iter(vaults))
         return {"vault_id": vault_id, "scope_key": matches[0][1], "scoped": True, "error": None}
+
+    if scope_map is None:
+        # A broken/conflicting map is not an unmapped scope: the extension must
+        # not choose through a contradictory routing configuration. Keep the
+        # historical fallback unchanged when no resolver is configured.
+        try:
+            resolver_spec = _profile_scoped_vault_resolver_spec()
+        except Exception as exc:
+            return _vault_resolver_failure(
+                f"resolver configuration unavailable ({type(exc).__name__})"
+            )
+        if resolver_spec is not None:
+            return {
+                "vault_id": None,
+                "scope_key": None,
+                "scoped": True,
+                "error": "vault scope map is invalid",
+            }
+        if scope_required:
+            return {
+                "vault_id": None,
+                "scope_key": None,
+                "scoped": True,
+                "error": "required client/project scope is missing or unmapped",
+            }
+        return {"vault_id": _resolve_vault_id(), "scope_key": None, "scoped": False, "error": None}
 
     if scope_map:
         matches = _scope_map_match(scope_map, identity)
@@ -982,13 +1143,14 @@ def _resolve_hook_scope(kwargs):
             return {"vault_id": vault_id, "scope_key": matches[0][1], "scoped": True, "error": None}
 
     if scope_required:
-        return {
+        error = {
             "vault_id": None,
             "scope_key": None,
             "scoped": True,
             "error": "required client/project scope is missing or unmapped",
         }
-    return {"vault_id": _resolve_vault_id(), "scope_key": None, "scoped": False, "error": None}
+        return _resolve_scope_with_resolver(kwargs, error)
+    return _resolve_scope_with_resolver(kwargs)
 
 
 def _bind_session_scope(kwargs, resolution):
@@ -1000,6 +1162,18 @@ def _bind_session_scope(kwargs, resolution):
     with _bdh_state_lock:
         existing = _session_scope_bindings.get(session_id)
         if existing:
+            if (
+                resolution.get("resolver_abstained")
+                and not resolution.get("scoped")
+                and resolution.get("scope_key") is None
+            ):
+                return {
+                    **resolution,
+                    "vault_id": existing["vault_id"],
+                    "scope_key": existing["scope_key"],
+                    "scoped": True,
+                    "error": None,
+                }
             if resolution.get("vault_id") not in (None, existing["vault_id"]):
                 return {
                     **resolution,

@@ -134,13 +134,14 @@ When `BDH_QUERY_REWRITE_ENABLED=true`, the bridge adds an LLM-based preprocessin
 | `BDH_SESSION_SYNTH_TIMEOUT` | `300` | Synthesis request timeout, clamped 60–600s |
 | `BDH_VAULT_SCOPE_MAP_FILE` | empty | Path to a JSON identity-to-vault map |
 | `BDH_VAULT_SCOPE_MAP_JSON` | empty | Inline JSON identity-to-vault map |
+| `BDH_VAULT_RESOLVER` | empty | Optional trusted callable (`package.module:function`), read from the active profile secret scope |
 
 Session synthesis retains the resolved `vault_id` captured for every successful
 turn and sends it with the final synthesis request. A session containing turns
 from more than one vault is rejected rather than merged, so knowledge cannot
-cross client boundaries. Sessions without an explicit scope retain the
-single-vault behavior: the synthesis request omits `vault_id` and BDH applies
-its configured default.
+cross client boundaries. If no explicit, mapped, or resolver-selected scope
+exists, the existing single-vault behavior remains: the synthesis request
+omits `vault_id` and BDH applies its configured default.
 
 ## Deterministic client/project vault scope
 
@@ -151,8 +152,13 @@ the natural-language message. Resolution order is:
 2. explicit structured `bdh_scope_id`, `project_id`, `client_id`, or
    `workspace_id`, resolved through the configured map;
 3. a configured stable hook identity built from `platform` plus `sender_id`,
-   `chat_id`, or `thread_id`;
-4. the legacy `BDH_VAULT_ID` default only when no scoped identity is declared.
+   `chat_id`, or `thread_id`; a unique map match wins, while conflicting
+   matches fail closed;
+4. the optional `BDH_VAULT_RESOLVER` for an unmapped structured scope or when
+   no scope is available;
+5. after resolver abstention, preserve the original fail-closed error for an
+   unmapped/required scope; otherwise use `BDH_VAULT_ID`, then the BDH server
+   default when no scope was declared.
 
 Configure the map as an external JSON file (recommended) or inline JSON. Keys
 are explicit operator-defined identities and values are BDH vault IDs:
@@ -169,14 +175,48 @@ are explicit operator-defined identities and values are BDH vault IDs:
 export BDH_VAULT_SCOPE_MAP_FILE=/path/to/bdh-vault-scopes.json
 ```
 
-An explicit project/client scope that is absent from the map fails closed; it
-does not fall back to `BDH_VAULT_ID`. Set `bdh_scope_required: true` (or
-`scope_required: true`) in structured hook metadata when a platform identity
-must be mapped and an unmapped identity must be rejected. Once a scoped vault
-is resolved, the bridge binds it to the session. Missing metadata on later
-turns reuses that binding, while a different vault rejects the turn. The same
-captured scope is used by automatic reads, per-turn writes, and session
-synthesis.
+An explicit project/client scope absent from the map still fails closed if the
+resolver is unset or abstains; it never falls back to `BDH_VAULT_ID`. Set
+`bdh_scope_required: true` (or `scope_required: true`) in structured hook
+metadata when a platform identity must be mapped and an unmapped identity must
+be rejected. Contradictory mapped identities fail closed and are never
+overridden by the resolver. If a scope map cannot be loaded, a configured
+resolver is not consulted to bypass that map error.
+
+### Optional vault resolver
+
+Set `BDH_VAULT_RESOLVER` to a trusted Python callable, for example
+`my_package.vaults:resolve`. It is read through the active Hermes profile
+secret scope and imported lazily; with the setting unset, the resolver module
+is not imported and the existing request payload is unchanged. No runtime
+dependency is added.
+
+The callable receives a fresh dictionary containing only available routing
+fields: `session_id`, `task_id`, `turn_id`, `platform`, `sender_id`,
+`parent_session_id`, `is_first_turn`, `project_id`, `client_id`,
+`workspace_id`, `bdh_scope_id`, `chat_id`, `thread_id`, plus
+`operation: "scope"`. It never receives `user_message`,
+`conversation_history`, or the raw `metadata` object.
+
+Return exactly one of:
+
+- `None` to abstain and continue the built-in resolution path;
+- `{"vault_id": "<non-empty ID>"}` to select a vault;
+- `{"vault_id": None, "error": "<reason>"}` to deny the turn.
+
+Any other result, import/configuration error, or exception fails closed and is
+logged. Explicit vault fields and unique scope-map matches bypass the resolver;
+an ambiguous/conflicting map does not invoke it. A resolver selection is bound
+to the session and reused for automatic retrieval, per-turn writes, and session
+synthesis. Later conflicting selections are rejected; an abstention reuses an
+existing binding before considering the profile default.
+
+The resolver runs synchronously on the turn path. Treat the configured module
+as executable trusted code and keep it fast/non-blocking; use a local or cached
+registry lookup rather than a network request. Vault IDs are not checked
+against the live BDH registry here; unknown IDs are rejected by BDH. Since the
+input intentionally excludes message text, this extension does not parse
+natural-language command selectors.
 
 This is bridge-side routing and requires no Hermes core modification. The
 `HERMES_SESSION_SCOPE_ID` value is deliberately not used because it can

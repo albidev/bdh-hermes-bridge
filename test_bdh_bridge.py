@@ -3,8 +3,10 @@
 import hashlib
 import importlib.util
 import json
+import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 
@@ -2275,9 +2277,17 @@ def _set_scope_map(monkeypatch, mapping):
     monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_JSON", json.dumps(mapping))
     monkeypatch.delenv("BDH_VAULT_SCOPE_MAP_FILE", raising=False)
     monkeypatch.delenv("BDH_VAULT_ID", raising=False)
+    monkeypatch.delenv("BDH_VAULT_RESOLVER", raising=False)
     bindings = getattr(bridge, "_session_scope_bindings", None)
     if bindings is not None:
         bindings.clear()
+
+
+def _set_vault_resolver(monkeypatch, resolve, name="test_vault_resolver_plugin"):
+    resolver_module = types.ModuleType(name)
+    setattr(resolver_module, "resolve", resolve)
+    monkeypatch.setitem(sys.modules, name, resolver_module)
+    monkeypatch.setenv("BDH_VAULT_RESOLVER", f"{name}:resolve")
 
 
 def test_project_scope_resolves_from_explicit_configured_map(monkeypatch):
@@ -2390,6 +2400,11 @@ def test_conflicting_project_and_client_scopes_fail_closed(monkeypatch):
         },
     )
     calls = []
+    resolver_calls = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: resolver_calls.append(context) or {"vault_id": "resolver-vault"},
+    )
     monkeypatch.setattr(
         bridge,
         "_bdh_query_sync",
@@ -2403,6 +2418,7 @@ def test_conflicting_project_and_client_scopes_fail_closed(monkeypatch):
         user_message="Explain the project integration architecture in detail.",
     ) is None
     assert calls == []
+    assert resolver_calls == []
 
 
 def test_session_binding_reuses_resolved_scope_and_rejects_changes(monkeypatch):
@@ -3190,4 +3206,439 @@ def test_context_only_turns_preserve_existing_session_synthesis_tests(monkeypatc
     meta = syntheses[0]["metadata"]
     assert meta.get("accepted_count") == 2
     assert meta.get("context_only_count") == 0
+
+
+def test_configured_vault_resolver_selects_read_vault_from_safe_context(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    received = []
+    requests = []
+
+    def resolve(context):
+        received.append(context)
+        return {"vault_id": "dynamic-vault"}
+
+    _set_vault_resolver(monkeypatch, resolve)
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: requests.append(kwargs) or {"response": ""},
+    )
+
+    bridge._on_pre_llm_call(
+        session_id="resolver-session",
+        task_id="task-7",
+        turn_id=8,
+        platform="discord",
+        sender_id="user-7",
+        parent_session_id="parent-2",
+        is_first_turn=True,
+        project_id="project-direct",
+        chat_id="chat-9",
+        thread_id="thread-10",
+        metadata={
+            "client_id": "client-meta",
+            "workspace_id": "workspace-meta",
+            "bdh_scope_id": "scope-meta",
+        },
+        user_message="How should this project architecture be organized?",
+        conversation_history=[{"role": "user", "content": "private history"}],
+    )
+
+    assert len(received) == 1
+    assert received[0] == {
+        "session_id": "resolver-session",
+        "task_id": "task-7",
+        "turn_id": 8,
+        "platform": "discord",
+        "sender_id": "user-7",
+        "parent_session_id": "parent-2",
+        "is_first_turn": True,
+        "project_id": "project-direct",
+        "client_id": "client-meta",
+        "workspace_id": "workspace-meta",
+        "bdh_scope_id": "scope-meta",
+        "chat_id": "chat-9",
+        "thread_id": "thread-10",
+        "operation": "scope",
+    }
+    assert requests[0]["vault_id"] == "dynamic-vault"
+
+
+def test_resolver_abstention_reuses_bound_vault_before_profile_default(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    resolver_calls = []
+    requests = []
+
+    def resolve(_context):
+        resolver_calls.append(None)
+        return {"vault_id": "client-a"} if len(resolver_calls) == 1 else None
+
+    _set_vault_resolver(monkeypatch, resolve)
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: requests.append(kwargs) or {"response": ""},
+    )
+    message = "Explain the architecture choices for this project in detail."
+
+    bridge._on_pre_llm_call(
+        session_id="resolver-bound-session", turn_id=1, user_message=message
+    )
+    bridge._on_pre_llm_call(
+        session_id="resolver-bound-session", turn_id=2, user_message=message
+    )
+
+    assert len(resolver_calls) == 2
+    assert [request["vault_id"] for request in requests] == ["client-a", "client-a"]
+
+
+def test_explicit_vault_and_unique_scope_map_precede_resolver(monkeypatch):
+    _set_scope_map(monkeypatch, {"project:mapped": "map-vault"})
+    resolver_calls = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: resolver_calls.append(context) or {"vault_id": "resolver-vault"},
+    )
+
+    explicit = bridge._resolve_hook_scope(
+        {"vault_id": "explicit-vault", "project_id": "mapped"}
+    )
+    metadata_explicit = bridge._resolve_hook_scope(
+        {"metadata": {"vault_id": "metadata-vault"}, "project_id": "mapped"}
+    )
+    mapped = bridge._resolve_hook_scope({"project_id": "mapped"})
+
+    assert explicit["vault_id"] == "explicit-vault"
+    assert metadata_explicit["vault_id"] == "metadata-vault"
+    assert mapped["vault_id"] == "map-vault"
+    assert resolver_calls == []
+
+
+def test_resolver_selection_can_resolve_an_unmapped_explicit_scope(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    _set_vault_resolver(monkeypatch, lambda _context: {"vault_id": "dynamic-vault"})
+
+    resolution = bridge._resolve_hook_scope({"project_id": "not-in-map"})
+
+    assert resolution == {
+        "vault_id": "dynamic-vault",
+        "scope_key": "resolver",
+        "scoped": True,
+        "error": None,
+    }
+
+
+def test_resolver_can_resolve_a_required_scope_without_scope_fields(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    _set_vault_resolver(monkeypatch, lambda _context: {"vault_id": "dynamic-vault"})
+
+    resolution = bridge._resolve_hook_scope(
+        {"session_id": "required-dynamic-scope", "bdh_scope_required": True}
+    )
+
+    assert resolution["vault_id"] == "dynamic-vault"
+    assert resolution["scoped"] is True
+
+
+def test_resolver_abstention_preserves_unmapped_scope_failure(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    _set_vault_resolver(monkeypatch, lambda _context: None)
+
+    resolution = bridge._resolve_hook_scope({"project_id": "not-in-map"})
+
+    assert resolution["vault_id"] is None
+    assert resolution["error"] == "explicit client/project scope is not configured"
+
+
+@pytest.mark.parametrize(
+    "hook_kwargs",
+    [{"platform": "discord", "sender_id": "client-a"}, {}],
+)
+def test_invalid_scope_map_does_not_call_resolver(monkeypatch, tmp_path, hook_kwargs):
+    _set_scope_map(
+        monkeypatch,
+        {"platform:discord|sender:client-a": "vault-b"},
+    )
+    map_file = tmp_path / "vault-map.json"
+    map_file.write_text(
+        json.dumps({"platform:discord|sender:client-a": "vault-a"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_FILE", str(map_file))
+    resolver_calls = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: resolver_calls.append(context) or {"vault_id": "resolver-vault"},
+    )
+
+    resolution = bridge._resolve_hook_scope(hook_kwargs)
+
+    assert resolution["vault_id"] is None
+    assert resolution["error"] == "vault scope map is invalid"
+    assert resolver_calls == []
+
+
+@pytest.mark.parametrize(
+    "failure", ["denial", "invalid", "exception", "bad_spec", "missing_module"]
+)
+def test_resolver_failures_block_read_write_and_session_buffer(monkeypatch, caplog, failure):
+    _set_scope_map(monkeypatch, {})
+    session_id = f"resolver-failure-{failure}"
+    bridge._session_buffers.pop(session_id, None)
+    bridge._turn_states.pop(session_id, None)
+    monkeypatch.setattr(bridge, "_SESSION_SYNTH_ENABLED", True)
+    reads = []
+    writes = []
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: reads.append(kwargs),
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_async",
+        lambda *args, **kwargs: writes.append(kwargs),
+    )
+    if failure == "bad_spec":
+        monkeypatch.setenv("BDH_VAULT_RESOLVER", "malformed-spec")
+    elif failure == "missing_module":
+        monkeypatch.setenv(
+            "BDH_VAULT_RESOLVER", "resolver_module_missing_for_integration:resolve"
+        )
+    elif failure == "denial":
+        _set_vault_resolver(
+            monkeypatch,
+            lambda _context: {"vault_id": None, "error": "project access denied"},
+            name=f"resolver_denial_{failure}",
+        )
+    elif failure == "invalid":
+        _set_vault_resolver(
+            monkeypatch,
+            lambda _context: {"vault_id": "dynamic-vault", "error": "not allowed"},
+            name=f"resolver_invalid_{failure}",
+        )
+    else:
+        def raise_error(_context):
+            raise RuntimeError("private implementation detail")
+
+        _set_vault_resolver(
+            monkeypatch, raise_error, name=f"resolver_exception_{failure}"
+        )
+
+    bridge._on_pre_llm_call(
+        session_id=session_id,
+        user_message="Explain the project architecture and its current design choices?",
+    )
+    bridge._on_post_api_request(
+        session_id=session_id,
+        finish_reason="stop",
+        assistant_message=type("Message", (), {"content": "answer"})(),
+    )
+
+    assert reads == []
+    assert writes == []
+    assert bridge._session_buffers.get(session_id, []) == []
+    assert "vault resolver" in caplog.text
+
+
+def test_resolver_change_for_bound_session_is_rejected(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    resolver_calls = []
+    requests = []
+
+    def resolve(_context):
+        resolver_calls.append(None)
+        return {"vault_id": "client-a" if len(resolver_calls) == 1 else "client-b"}
+
+    _set_vault_resolver(monkeypatch, resolve)
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: requests.append(kwargs) or {"response": ""},
+    )
+    message = "Explain the architecture choices for this project in detail."
+
+    bridge._on_pre_llm_call(
+        session_id="resolver-change-session", turn_id=1, user_message=message
+    )
+    bridge._on_pre_llm_call(
+        session_id="resolver-change-session", turn_id=2, user_message=message
+    )
+
+    assert len(resolver_calls) == 2
+    assert [request["vault_id"] for request in requests] == ["client-a"]
+
+
+def test_resolver_session_binding_is_cleared_on_finalize_and_reset(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: {"vault_id": f"vault-{context['session_id']}"},
+    )
+    message = "Remember this durable routing decision for the project."
+
+    bridge._remember_turn_state({"session_id": "finalized"}, message)
+    assert bridge._session_scope_bindings["finalized"]["vault_id"] == "vault-finalized"
+    bridge._on_session_finalize(session_id="finalized")
+    assert "finalized" not in bridge._session_scope_bindings
+
+    bridge._remember_turn_state({"session_id": "reset"}, message)
+    assert bridge._session_scope_bindings["reset"]["vault_id"] == "vault-reset"
+    bridge._on_session_reset(old_session_id="reset")
+    assert "reset" not in bridge._session_scope_bindings
+
+
+def test_resolver_scope_propagates_through_write_buffer_and_synthesis(monkeypatch):
+    _enable_synth(monkeypatch, min_turns=1)
+    _set_scope_map(monkeypatch, {})
+    resolver_calls = []
+
+    def resolve(context):
+        resolver_calls.append(context)
+        return {"vault_id": "dynamic-vault"}
+
+    _set_vault_resolver(monkeypatch, resolve)
+    calls = []
+
+    def fake_sync(*args, **kwargs):
+        calls.append(("read", kwargs))
+        return {"response": ""}
+
+    def fake_async(*args, **kwargs):
+        calls.append(("write", kwargs))
+        _complete_fake_write(kwargs)
+
+    monkeypatch.setattr(bridge, "_bdh_query_sync", fake_sync)
+    monkeypatch.setattr(bridge, "_bdh_query_async", fake_async)
+    message = "Store this durable architecture decision for later retrieval."
+
+    bridge._on_pre_llm_call(
+        session_id="resolver-propagation", turn_id=1, user_message=message
+    )
+    turn_state = bridge._turn_states[
+        bridge._turn_state_key({"session_id": "resolver-propagation", "turn_id": 1})
+    ]
+    assert turn_state["scope_key"] == "resolver"
+    assert turn_state["vault_resolved"] is True
+    bridge._on_post_api_request(
+        session_id="resolver-propagation",
+        turn_id=1,
+        finish_reason="stop",
+        assistant_message=type("Message", (), {"content": "answer"})(),
+    )
+    buffered = bridge._session_buffers["resolver-propagation"][0]
+    bridge._on_session_finalize(session_id="resolver-propagation")
+
+    assert buffered["vault_id"] == "dynamic-vault"
+    assert len(resolver_calls) == 1
+    assert calls[0][0] == "read" and calls[0][1]["vault_id"] == "dynamic-vault"
+    writes = [kwargs for _, kwargs in calls if kwargs.get("source") == "assistant_response"]
+    syntheses = [kwargs for _, kwargs in calls if kwargs.get("source") == "session_synthesis"]
+    assert len(writes) == len(syntheses) == 1
+    assert writes[0]["vault_id"] == syntheses[0]["vault_id"] == "dynamic-vault"
+
+
+def test_vault_id_from_hook_uses_configured_resolver(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    _set_vault_resolver(monkeypatch, lambda _context: {"vault_id": "dynamic-vault"})
+
+    assert bridge._vault_id_from_hook({"session_id": "vault-id-helper"}) == "dynamic-vault"
+
+
+def test_external_vault_resolver_module_name_is_not_shadowed(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    resolver_module = types.ModuleType("vault_resolver")
+    setattr(resolver_module, "resolve", lambda _context: {"vault_id": "external-vault"})
+    monkeypatch.setitem(sys.modules, "vault_resolver", resolver_module)
+    monkeypatch.setenv("BDH_VAULT_RESOLVER", "vault_resolver:resolve")
+
+    assert bridge._vault_id_from_hook({}) == "external-vault"
+
+
+def test_resolver_configuration_uses_active_profile_secret_scope(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    global_module = types.ModuleType("global_resolver_config")
+    setattr(global_module, "resolve", lambda _context: {"vault_id": "global-vault"})
+    profile_module = types.ModuleType("profile_resolver_config")
+    setattr(profile_module, "resolve", lambda _context: {"vault_id": "profile-vault"})
+    monkeypatch.setitem(sys.modules, "global_resolver_config", global_module)
+    monkeypatch.setitem(sys.modules, "profile_resolver_config", profile_module)
+    monkeypatch.setenv("BDH_VAULT_RESOLVER", "global_resolver_config:resolve")
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+
+    token = set_secret_scope({"BDH_VAULT_RESOLVER": "profile_resolver_config:resolve"})
+    try:
+        resolution = bridge._resolve_hook_scope({"session_id": "profile-resolver-config"})
+    finally:
+        reset_secret_scope(token)
+
+    assert resolution["vault_id"] == "profile-vault"
+
+
+def test_explicit_bdh_query_does_not_invoke_hook_resolver(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    resolver_calls = []
+    requests = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: resolver_calls.append(context) or {"vault_id": "resolver-vault"},
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda query, **kwargs: requests.append((query, kwargs)) or {"response": "found"},
+    )
+
+    bridge._tool_bdh_query({"query": "find the note", "vault_id": "tool-vault"})
+
+    assert requests[0][1]["vault_id"] == "tool-vault"
+    assert resolver_calls == []
+
+
+def test_unconfigured_resolver_preserves_automatic_request_payload(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    captured = {}
+    resolver_imports = []
+    import importlib
+
+    original_import_module = importlib.import_module
+
+    def track_resolver_import(module_name, *args, **kwargs):
+        if module_name == "vault_resolver_loader":
+            resolver_imports.append(module_name)
+        return original_import_module(module_name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", track_resolver_import)
+    import vault_router
+
+    monkeypatch.setattr(vault_router, "suggest_vault", lambda _query: None)
+
+    def fake_request(endpoint, payload, **kwargs):
+        captured.update(endpoint=endpoint, payload=payload, request_options=kwargs)
+        return {}
+
+    monkeypatch.setattr(bridge, "_bdh_request", fake_request)
+    bridge._on_pre_llm_call(
+        session_id="unconfigured-resolver",
+        user_message="Explain the automatic retrieval routing behavior?",
+    )
+
+    assert captured["endpoint"] == "/api/query"
+    assert captured["payload"] == {
+        "query": "Explain the automatic retrieval routing behavior?",
+        "learn": False,
+        "respond": False,
+        "include_context": True,
+        "context_budget_chars": bridge._CONTEXT_BUDGET_CHARS,
+        "vault_id": "core",
+        "source": "automatic_retrieval",
+    }
+    assert captured["request_options"] == {
+        "timeout": 2,
+        "retries": 1,
+        "retry_on_timeout": False,
+    }
+    assert resolver_imports == []
 
