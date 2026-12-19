@@ -1807,6 +1807,24 @@ def _refresh_epoch_locked(session_id, store):
     logger.warning("[bdh-bridge] durable session changed — synthesis deferred")
 
 
+def _legacy_single_profile():
+    """Only a non-routed process can establish the old buffer's policy."""
+    try:
+        from agent import secret_scope
+    except ImportError:
+        secret_scope = None
+    try:
+        if secret_scope is not None:
+            if secret_scope.is_multiplex_active():
+                return False
+            routed = getattr(secret_scope, "serves_routed_profile", None)
+            if routed is not None and routed():
+                return False
+        return _profile_scoped_vault_resolver_spec() is None
+    except Exception:
+        return False
+
+
 def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None,
                              *, claim_home=None, closed_guard=None, live_guard=None):
     """Fire-and-forget a curated session synthesis to BDH, if worth it.
@@ -1859,12 +1877,17 @@ def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None
         synthesis_vault_id = next(iter(scopes))
         # A legacy resolved_default flag or named vault alone cannot distinguish
         # a legitimate destination from fallback after resolver abstention.
-        # Never consult the lifecycle caller's profile to make that decision.
+        # Honor that older format only for non-routed single-profile upgrades.
         valid_id = _scope_text(synthesis_vault_id) is not None
         allow_default = not _scope_map_configured() and (valid_id or synthesis_vault_id is None)
+        legacy = (
+            allow_default and any("write_scope" not in t for t in buf)
+            and _legacy_single_profile()
+        )
         if not all(
             (turn.get("write_scope") == "scoped" and valid_id)
             or (turn.get("write_scope") == "single_vault" and allow_default)
+            or (legacy and "write_scope" not in turn and (valid_id or turn.get("resolved_default") is True))
             for turn in buf
         ):
             logger.warning("[bdh-bridge] missing vault scope — synthesis skipped; session retained")

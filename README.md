@@ -196,9 +196,9 @@ the profile default, but that fallback alone does not authorize an assistant
 write or a synthesis turn (including context-only turns). The bridge logs
 `missing vault scope` and skips the write. Idle and final flushes also reject
 buffers without proof of write authority. With neither a map nor a resolver,
-single-vault deployments keep their fallback behavior for new turns. Before
-upgrading, [reconcile older buffers](docs/session-synthesis.md#durable-delivery-and-profile-scope)
-that lack this provenance.
+single-profile deployments keep their fallback behavior across upgrades.
+For scoped or multiplexed deployments, [reconcile older buffers](docs/session-synthesis.md#durable-delivery-and-profile-scope)
+that lack this provenance before upgrading.
 
 ### Explicit client command selector
 

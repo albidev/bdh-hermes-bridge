@@ -52,13 +52,19 @@ def test_idle_after_profile_scope_exit_keeps_resolved_server_default(store, monk
 
 
 @pytest.mark.parametrize("vault_id", [None, "core"])
-@pytest.mark.parametrize("mapped", [False, True])
-def test_scoped_synthesis_does_not_guess_legacy_provenance(store, monkeypatch, vault_id, mapped):
+@pytest.mark.parametrize("mode", ["multiplex", "map", "resolver"])
+def test_scoped_synthesis_does_not_guess_legacy_provenance(store, monkeypatch, vault_id, mode):
     old = {"user": "legacy", "assistant": "text", "vault_id": vault_id}
     if vault_id is None:
         old["resolved_default"] = True  # Also emitted on resolver abstention before upgrade.
-    if mapped:
+    if mode == "map":
         monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_JSON", '{"client:a":"vault-a"}')
+    elif mode == "resolver":
+        monkeypatch.setenv("BDH_VAULT_RESOLVER", "example:resolve")
+    else:
+        from agent import secret_scope
+        monkeypatch.setattr(secret_scope, "is_multiplex_active", lambda: True)
+        monkeypatch.setattr(bridge, "_profile_scoped_vault_resolver_spec", lambda: None)
     store.append("s", old)
     bridge._session_buffers.update(store.all_sessions())
     sent = []
@@ -66,6 +72,29 @@ def test_scoped_synthesis_does_not_guess_legacy_provenance(store, monkeypatch, v
     bridge._flush_session_synthesis("s", final=False)
     assert not sent and not _pending(store)
     assert store.snapshot("s") == [old]
+
+
+@pytest.mark.parametrize("vault_id", [None, "core"])
+@pytest.mark.parametrize("continued", [False, True])
+def test_scoped_synthesis_single_profile_upgrade(store, monkeypatch, vault_id, continued):
+    old = {"user": "legacy", "assistant": "text", "vault_id": vault_id}
+    if vault_id is None:
+        old["resolved_default"] = True
+    store.append("s", old)
+    bridge._session_buffers.update(store.all_sessions())
+    if continued:
+        monkeypatch.setattr(bridge, "_profile_scoped_vault_id", lambda: vault_id)
+        bridge._remember_turn_state({"session_id": "s"}, "continued")
+        bridge._update_turn_state({"session_id": "s"}, "", False, False)
+        bridge._on_post_api_request(session_id="s", finish_reason="stop",
+                                    assistant_message=SimpleNamespace(content="answer"))
+    sent = []
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda **kw: sent.append(kw))
+    bridge._flush_session_synthesis("s", final=False)
+    [request] = sent
+    assert request["vault_id"] == vault_id
+    assert "legacy" in request["user_prompt"]
+    assert ("continued" in request["user_prompt"]) == continued
 
 
 @pytest.mark.parametrize("mapped", [False, True])
