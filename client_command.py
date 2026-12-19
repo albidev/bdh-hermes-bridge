@@ -9,8 +9,9 @@ import re
 
 _SELECTOR = re.compile(r"client:([A-Za-z0-9][A-Za-z0-9._-]*)(?=\s|$)")
 # Match standalone echoes and Markdown quotes, not URL hosts, paths or ports.
+_ECHO_BOUNDARY = re.compile(r"(?<=[\s`'\"(\[{>*“‘])")
 _GENERATED_SELECTOR = re.compile(
-    r"(?:^[ \t>]*|(?<=[\s`'\"(\[{>*“‘]))client:[A-Za-z0-9][A-Za-z0-9._-]*"
+    rf"(?:^[ \t>]*|{_ECHO_BOUNDARY.pattern})client:[A-Za-z0-9][A-Za-z0-9._-]*"
     r"(?=$|[\s`'\")\]}>*,;:!?“”’])[ \t]*", re.MULTILINE,
 )
 _CONTENT_JSON_PREFIX = "\x00json:"  # Hermes SessionDB structured content sentinel
@@ -103,14 +104,6 @@ def without_selector(parts, client_id=None):
     for part in parts:
         offset += len(part)
         boundaries.add(offset)
-    # Quotes and Markdown formatting can precede a split selector. Keep
-    # existing separators outside the token, even in a multi-line reply.
-    for match in re.finditer(prefix, compact):
-        first = match.end()
-        end = first + len(client_id or "")
-        if not client_id or compact[first:end].casefold() != client_id.casefold():
-            end = first + 1
-        boundaries.difference_update(range(match.start() + 1, end))
     # Splitting a URL at its authority can turn a hostname into a standalone
     # selector. Only repair the authority, never guess whether the next
     # text block continues a path or begins a new word.
@@ -118,6 +111,17 @@ def without_selector(parts, client_id=None):
     # extend across more digits when a URL delimiter confirms the port.
     for url in re.finditer(r"https?://client:(?:[0-9]{1,5}[/?#]|[0-9])", compact, re.IGNORECASE):
         boundaries.difference_update(range(url.start() + 1, url.end()))
+    # Only join a token where cleanup could remove it. In particular, a
+    # repaired URL host isn't a selector, even if the port matches the ID.
+    for match in re.finditer(prefix, compact):
+        start = match.start()
+        if start and start not in boundaries and not _ECHO_BOUNDARY.match(compact, start):
+            continue
+        first = match.end()
+        end = first + len(client_id or "")
+        if not client_id or compact[first:end].casefold() != client_id.casefold():
+            end = first + 1
+        boundaries.difference_update(range(start + 1, end))
     rendered = []
     offset = 0
     for part in parts:

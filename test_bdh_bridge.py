@@ -4533,9 +4533,18 @@ def test_client_command_lifecycle_checks_typed_session(monkeypatch, boundary, pe
     bridge._forget_session_scope(sid)
 
 
-def test_client_command_keeps_numeric_prose_after_port():
-    parts = ["See https://client:443", "200 OK is expected."]
-    assert bridge.client_command.without_selector(parts, "a") == " ".join(parts)
+@pytest.mark.parametrize("client_id", ["a", "443200"])
+@pytest.mark.parametrize("prefix", ["https://", "http://", "https://example.org/", "my-"])
+def test_client_command_keeps_numeric_prose_after_port(client_id, prefix):
+    parts = [f"See {prefix}client:443", "200 OK is expected."]
+    assert bridge.client_command.without_selector(parts, client_id) == " ".join(parts)
+
+
+def test_client_command_joins_only_standalone_selector_in_split_reply():
+    parts = ["> client:443", "200 Check https://", "client:443", "200 OK is expected."]
+    assert bridge.client_command.without_selector(parts, "443200") == (
+        "Check https://client:443 200 OK is expected."
+    )
 
 
 @pytest.mark.parametrize("split_host", [False, True])
