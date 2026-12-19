@@ -2290,6 +2290,16 @@ def _set_vault_resolver(monkeypatch, resolve, name="test_vault_resolver_plugin")
     monkeypatch.setenv("BDH_VAULT_RESOLVER", f"{name}:resolve")
 
 
+def _set_registry_request(monkeypatch, vault_ids, requests):
+    def fake_request(endpoint, payload=None, **kwargs):
+        requests.append((endpoint, payload, kwargs))
+        if endpoint == "/api/vaults":
+            return {"default_vault": "core", "vaults": [{"id": value} for value in vault_ids]}
+        return {"response": ""}
+
+    monkeypatch.setattr(bridge, "_bdh_request", fake_request)
+
+
 def test_project_scope_resolves_from_explicit_configured_map(monkeypatch):
     """An explicit project identity maps to its vault without text inference."""
     _set_scope_map(
@@ -2452,6 +2462,30 @@ def test_session_binding_reuses_resolved_scope_and_rejects_changes(monkeypatch):
         user_message=message,
     )
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("scope", [{"project_id": "client-a"}, {"vault_id": "client-a"}])
+def test_ordinary_binding_rejects_conflicting_profile_default(monkeypatch, scope):
+    _set_scope_map(monkeypatch, {"project:client-a": "client-a"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    calls = []
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: calls.append(kwargs) or {"response": ""},
+    )
+    common = {
+        "session_id": "static-binding-default-" + next(iter(scope)),
+        "platform": "discord",
+        "sender_id": "user-1",
+        "user_message": "Explain this project architecture in detail?",
+    }
+
+    bridge._on_pre_llm_call(**common, turn_id=1, **scope)
+    bridge._on_pre_llm_call(**common, turn_id=2)
+
+    assert [call["vault_id"] for call in calls] == ["client-a"]
+    assert bridge._turn_states[(common["session_id"], "2")]["scope_error"]
 
 
 def test_async_write_reuses_scope_captured_by_pre_hook(monkeypatch):
@@ -3909,4 +3943,1085 @@ def test_unconfigured_resolver_preserves_automatic_request_payload(monkeypatch):
         "retry_on_timeout": False,
     }
     assert resolver_imports == []
+
+
+@pytest.mark.parametrize(
+    ("client_id", "vault_id"),
+    [("client-a", "vault-a"), ("client-b", "vault-b")],
+)
+def test_explicit_client_command_routes_and_strips_selector_from_bdh_state(
+    monkeypatch, client_id, vault_id
+):
+    _set_scope_map(
+        monkeypatch,
+        {"client:client-a": "vault-a", "client:client-b": "vault-b"},
+    )
+    resolver_calls = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: resolver_calls.append(context) or {"vault_id": "resolver-vault"},
+    )
+    import vault_router
+
+    monkeypatch.setattr(vault_router, "suggest_vault", lambda _query: None)
+    requests = []
+    _set_registry_request(monkeypatch, ["core", "vault-a", "vault-b"], requests)
+    bridge._on_pre_llm_call(
+        session_id=f"command-scope-{client_id}",
+        turn_id=1,
+        platform="discord",
+        sender_id="user-1",
+        user_message=f"client:{client_id} How does this project architecture work?",
+    )
+
+    assert [endpoint for endpoint, _, _ in requests] == ["/api/vaults", "/api/query"]
+    query_payload = requests[1][1]
+    assert query_payload["vault_id"] == vault_id
+    assert query_payload["query"] == "How does this project architecture work?"
+    assert query_payload["learn"] is False
+    assert query_payload["respond"] is False
+    assert resolver_calls == []
+    state = bridge._turn_states[
+        bridge._turn_state_key({"session_id": f"command-scope-{client_id}", "turn_id": 1})
+    ]
+    assert state["vault_id"] == vault_id
+    assert state["user_message"] == "How does this project architecture work?"
+
+
+@pytest.mark.parametrize("prior", [
+    "client:client-a Explain the Storeden flow.",
+    [{"text": "client:client-a"}, {"text": "Explain the Storeden flow."}],
+    [{"text": "client:cli"}, {"text": "ent-a Explain the Storeden flow."}],
+])
+def test_client_command_rewrite_excludes_prior_user_turns(monkeypatch, prior):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    _set_registry_request(monkeypatch, ["vault-a"], [])
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    captured = []
+    monkeypatch.setattr(bridge, "_rewrite_query", lambda msg, ctx: captured.append((msg, ctx)) or {
+        "should_retrieve": False, "store_candidate": False, "query": msg,
+    })
+    question = "How are the orders synchronized?"
+    bridge._on_pre_llm_call(
+        session_id="command-prior", user_message="client:client-a " + question,
+        conversation_history=[
+            {"role": "user", "content": prior},
+            {"role": "assistant", "content": "It synchronizes orders."},
+        ],
+    )
+    assert captured == [(question, "")]
+
+
+def test_ordinary_rewrite_keeps_assistant_literal():
+    history = [{"role": "assistant", "content": "client:a is a literal example."}]
+    assert bridge._extract_context(history) == "[assistant] client:a is a literal example."
+
+
+@pytest.mark.parametrize("current", [
+    "Please explain the queue?",
+    [{"text": "Please explain "}, {"text": "the queue?"}],
+    [{"text": "Please expl"}, {"text": "ain the queue?"}],
+    [{"text": "Please"}, {"text": "expl"}, {"text": "ain the queue?"}],
+    [{"text": "Ple"}, {"text": "ase"}, {"text": "explain"}, {"text": "the queue?"}],
+])
+def test_rewrite_excludes_only_current_question_and_keeps_repeated_history(monkeypatch, current):
+    _set_scope_map(monkeypatch, {})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    captured = []
+    monkeypatch.setattr(bridge, "_rewrite_query", lambda msg, ctx: captured.append(ctx) or {
+        "should_retrieve": False, "store_candidate": False, "query": msg,
+    })
+    question = "Please explain the queue?"
+    bridge._on_pre_llm_call(
+        session_id="repeat-question", user_message=question,
+        conversation_history=[
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": question},
+            {"role": "user", "content": current},
+        ],
+    )
+    assert captured == [f"[user] {question}\n[assistant] {question}"]
+
+
+@pytest.mark.parametrize("rejected", ["client:b", "client:unknown", "client:bad/id", "client:a"])
+def test_client_command_rewrite_never_replays_rejected_history(monkeypatch, rejected):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "client:b": "vault-b"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    contexts = []
+
+    def rewrite(msg, ctx):
+        contexts.append(ctx)
+        return {"should_retrieve": True, "store_candidate": True, "query": ctx or msg}
+
+    monkeypatch.setattr(bridge, "_rewrite_query", rewrite)
+    sid = "reject-history"
+    first = "client:a Explain the queue implementation?"
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message=first)
+    assert requests[-1][1]["vault_id"] == "vault-a"
+    requests.clear()
+    denied = rejected + " Describe the private deployment schedule."
+    fields = {"sender_id": "other"} if rejected == "client:a" else {}
+    bridge._on_pre_llm_call(session_id=sid, turn_id=2, user_message=denied, **fields)
+    assert not requests
+    followup = "Explain the queue retry policy in detail?"
+    bridge._on_pre_llm_call(session_id=sid, turn_id=3, user_message=followup, conversation_history=[
+        {"role": "user", "content": first}, {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": denied}, {"role": "assistant", "content": "private reply"},
+        {"role": "user", "content": followup},
+    ])
+    assert contexts == ["", ""]
+    assert requests[-1][1]["query"] == followup
+
+
+def test_current_command_turn_is_excluded_after_selector_stripping(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    _set_registry_request(monkeypatch, ["vault-a"], [])
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    captured = []
+
+    def fake_rewrite(user_message, context_text):
+        captured.append(context_text)
+        return {
+            "should_retrieve": True,
+            "store_candidate": True,
+            "query": user_message,
+            "search_query": "",
+            "sub_queries": [],
+        }
+
+    monkeypatch.setattr(bridge, "_rewrite_query", fake_rewrite)
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: {"response": ""},
+    )
+    command = "client:client-a Explain the Storeden flow."
+
+    bridge._on_pre_llm_call(
+        session_id="command-rewrite-context",
+        turn_id=1,
+        user_message=command,
+        conversation_history=[{"role": "user", "content": command}],
+    )
+
+    assert captured == [""]
+
+
+def test_unknown_client_command_fails_before_any_bdh_request(monkeypatch, caplog):
+    _set_scope_map(monkeypatch, {})
+    resolver_calls = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: resolver_calls.append(context) or {"vault_id": "resolver-vault"},
+    )
+    requests = []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+    bridge._on_pre_llm_call(
+        session_id="unknown-client-command",
+        user_message="client:unknown-client Explain this architecture clearly.",
+    )
+
+    assert requests == []
+    assert resolver_calls == []
+    assert "client command scope rejected" in caplog.text
+    state = bridge._turn_states["unknown-client-command"]
+    assert state["scope_error"]
+    assert state["vault_resolved"] is False
+
+
+def test_conflicting_client_command_selectors_fail_before_registry_or_query(monkeypatch):
+    _set_scope_map(
+        monkeypatch,
+        {"client:client-a": "vault-a", "client:client-b": "vault-b"},
+    )
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+
+    bridge._on_pre_llm_call(
+        session_id="conflicting-client-command",
+        user_message="client:client-a client:client-b Explain the integration.",
+    )
+
+    assert requests == []
+    state = bridge._turn_states["conflicting-client-command"]
+    assert state["scope_error"]
+
+
+def test_mapped_client_command_with_unregistered_vault_sends_no_query(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-missing"})
+    requests = []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+
+    bridge._on_pre_llm_call(
+        session_id="unregistered-client-vault",
+        user_message="client:client-a Explain the integration.",
+    )
+
+    assert [endpoint for endpoint, _, _ in requests] == ["/api/vaults"]
+    state = bridge._turn_states["unregistered-client-vault"]
+    assert state["scope_error"]
+    assert state["vault_resolved"] is False
+
+
+def test_freeform_client_mention_does_not_activate_command_selector(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    import vault_router
+
+    monkeypatch.setattr(vault_router, "suggest_vault", lambda _query: None)
+    requests = []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+
+    bridge._on_pre_llm_call(
+        session_id="freeform-client-mention",
+        conversation_history=[{"role": "user", "content": [
+            {"text": "Please document this syntax: "}, {"text": "client:a is a literal example."},
+        ]}],
+        user_message="Can you explain how Example Client handles project architecture?",
+    )
+
+    assert [endpoint for endpoint, _, _ in requests] == ["/api/query"]
+    assert requests[0][1]["vault_id"] == "core"
+
+
+def test_case_variant_client_label_is_not_a_command_selector(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    import vault_router
+
+    monkeypatch.setattr(vault_router, "suggest_vault", lambda _query: None)
+    requests = []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+
+    bridge._on_pre_llm_call(
+        session_id="case-variant-client-label",
+        user_message="Client: client-a should be discussed as ordinary prose?",
+    )
+
+    assert [endpoint for endpoint, _, _ in requests] == ["/api/query"]
+    assert requests[0][1]["vault_id"] == "core"
+
+
+@pytest.mark.parametrize("fields", [
+    {"vault_id": "vault-a", "metadata": {"vault_id": "vault-b"}},
+    {"metadata": {"client_id": "b"}}, {"sender_id": "other"}, {"bdh_vault_id": "vault-b"},
+])
+def test_client_command_refuses_conflicting_post_scope(monkeypatch, fields):
+    _enable_synth(monkeypatch, min_turns=1)
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    sid = "post-conflict"
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, sender_id="original",
+                            user_message="client:a Explain the queue implementation?")
+    assert requests[-1][1]["vault_id"] == "vault-a"
+    bridge._on_post_api_request(session_id=sid, turn_id=1, finish_reason="stop", **fields,
+                                assistant_message=types.SimpleNamespace(content="private answer"))
+    assert writes == []
+    assert sid not in bridge._session_buffers
+    assert (sid, "1") not in bridge._turn_states
+
+
+@pytest.mark.parametrize("boundary", ["reset", "finalize"])
+@pytest.mark.parametrize("turn_id", [None, 1])
+def test_client_command_revoked_during_first_registry_lookup(monkeypatch, boundary, turn_id):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    sid = f"lost-reservation-{boundary}-{turn_id}"
+    requests, writes, lookups = [], [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+
+    def registry():
+        lookups.append(sid)
+        if boundary == "reset":
+            bridge._on_session_reset(old_session_id=sid)
+        else:
+            bridge._on_session_finalize(session_id=sid)
+        return {"vault-a"}
+
+    monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", registry)
+    bridge._on_pre_llm_call(session_id=sid, turn_id=turn_id,
+                            user_message="client:a Explain the queue implementation?")
+    bridge._on_post_api_request(session_id=sid, turn_id=turn_id, finish_reason="stop",
+                                assistant_message=types.SimpleNamespace(content="private answer"))
+    assert lookups == [sid]
+    assert requests == writes == []
+    assert sid not in bridge._session_scope_bindings
+
+
+@pytest.mark.parametrize("prefix", ["", "client:b "])
+def test_pending_client_command_blocks_overlapping_turn(monkeypatch, prefix):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "client:b": "vault-b"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    sid = f"pending-command-{bool(prefix)}"
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["core", "vault-a", "vault-b"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    registry = bridge._bdh_vault_registry_ids
+
+    def interleave():
+        monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", registry)
+        bridge._on_pre_llm_call(session_id=sid, turn_id=2,
+                                user_message=prefix + "Explain the private deployment schedule?")
+        return registry()
+
+    monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", interleave)
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1,
+                            user_message="client:a Explain the queue implementation?")
+    bridge._on_post_api_request(session_id=sid, turn_id=2, finish_reason="stop",
+                                assistant_message=types.SimpleNamespace(content="private answer"))
+    assert writes == []
+    bridge._on_pre_llm_call(session_id=sid, turn_id=3,
+                            user_message="Explain the queue retry policy?")
+    assert [path for path, _, _ in requests] == ["/api/vaults", "/api/query"] * 2
+    assert [body["vault_id"] for path, body, _ in requests if path == "/api/query"] == [
+        "vault-a", "vault-a",
+    ]
+
+
+@pytest.mark.parametrize("phase", ["resolve", "rewrite", "answer", "context-only"])
+def test_client_command_revokes_earlier_ordinary_turn(monkeypatch, phase):
+    _enable_synth(monkeypatch, min_turns=1)
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw["vault_id"]))
+    sid = f"ordinary-first-{phase}"
+    started, release = threading.Event(), threading.Event()
+    registry = bridge._bdh_vault_registry_ids
+    resolve = bridge._resolve_hook_scope
+
+    def wait_in_registry():
+        started.set()
+        if release.wait(5):
+            return registry()
+
+    worker = threading.Thread(target=bridge._on_pre_llm_call, kwargs={
+        "session_id": sid, "turn_id": 2, "user_message": "client:a Explain the queue implementation?",
+    })
+
+    def overlap():
+        worker.start()
+        started.wait(5)
+
+    def resolve_first(fields, **kw):
+        if phase == "resolve" and fields.get("turn_id") == 1:
+            overlap()
+        return resolve(fields, **kw)
+
+    def rewrite(msg, ctx):
+        if phase == "rewrite" and "ordinary" in msg:
+            overlap()
+        return {"query": msg, "should_retrieve": "ordinary" not in msg or phase in ("resolve", "rewrite"),
+                "store_candidate": phase != "context-only"}
+
+    class Answer:
+        @property
+        def content(self):
+            if phase in ("answer", "context-only"):
+                overlap()
+            return "The private answer."
+
+    monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", wait_in_registry)
+    monkeypatch.setattr(bridge, "_resolve_hook_scope", resolve_first)
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(bridge, "_rewrite_query", rewrite)
+    try:
+        bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message="Explain the ordinary schedule?")
+        bridge._on_post_api_request(session_id=sid, turn_id=1, finish_reason="stop", assistant_message=Answer())
+        assert started.is_set()
+        assert not requests and not writes and not bridge._session_buffers.get(sid)
+    finally:
+        release.set()
+        if worker.ident is not None:
+            worker.join(5)
+    assert [body["vault_id"] for path, body, _ in requests if path == "/api/query"] == ["vault-a"]
+
+
+@pytest.mark.parametrize("phase", ["rewrite", "answer", "context-only"])
+def test_client_command_revoked_during_hook_cannot_dispatch(monkeypatch, phase):
+    _enable_synth(monkeypatch, min_turns=1)
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "client:b": "vault-b"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw["vault_id"]))
+    sid = f"revoked-{phase}"
+
+    def rebind():
+        bridge._on_session_reset(old_session_id=sid)
+        monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", False)
+        bridge._on_pre_llm_call(session_id=sid, turn_id=2, user_message="client:b Explain the queue implementation?")
+
+    def rewrite(msg, ctx):
+        if phase == "rewrite":
+            rebind()
+        return {"query": msg, "should_retrieve": phase == "rewrite", "store_candidate": phase != "context-only"}
+
+    class Answer:
+        @property
+        def content(self):
+            rebind()
+            return "The private answer."
+
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(bridge, "_rewrite_query", rewrite)
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message="client:a Explain the queue implementation?")
+    if phase != "rewrite":
+        bridge._on_post_api_request(session_id=sid, turn_id=1, finish_reason="stop", assistant_message=Answer())
+    assert [body["vault_id"] for path, body, _ in requests if path == "/api/query"] == ["vault-b"]
+    assert not writes and not bridge._session_buffers.get(sid)
+    assert not bridge._session_pending_writes.get(sid)
+
+
+def test_client_command_late_post_cannot_write_after_rebinding(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "client:b": "vault-b"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw["vault_id"]))
+    sid = "late-command"
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message="client:a Explain the queue implementation?")
+    bridge._forget_session_scope(sid)
+    bridge._on_pre_llm_call(session_id=sid, turn_id=2, user_message="client:b Explain the queue implementation?")
+    for turn_id in (1, 2):
+        bridge._on_post_api_request(session_id=sid, turn_id=turn_id, finish_reason="stop",
+                                    assistant_message=types.SimpleNamespace(content="answer"))
+    assert writes == ["vault-b"]
+
+
+@pytest.mark.parametrize("gate", ["platform", "source", "blacklist"])
+def test_client_command_checks_isolation_before_registry(monkeypatch, gate):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    sid = f"command-gate-{gate}"
+    source = {} if gate == "blacklist" else {gate: "cron"}
+    monkeypatch.setattr(bridge, "_is_prompt_blacklisted", lambda text: gate == "blacklist" and "private" in text)
+    bridge._on_pre_llm_call(**source, session_id=sid, turn_id=1,
+                            user_message="client:a Explain the private deployment schedule?")
+    bridge._on_post_api_request(session_id=sid, turn_id=1, finish_reason="stop",
+                                assistant_message=types.SimpleNamespace(content="private answer"))
+    assert requests == writes == []
+    assert sid not in bridge._session_scope_bindings
+
+    bridge._on_pre_llm_call(**source, session_id=sid, turn_id=2,
+                            user_message="client:a [BDH:ALLOW-CRON] Explain the queue implementation?")
+    assert [path for path, _, _ in requests] == ["/api/vaults", "/api/query"]
+    requests.clear()
+    bridge._on_pre_llm_call(**source, session_id=sid, turn_id=3,
+                            user_message="Explain the private deployment schedule?")
+    assert requests == []
+
+
+@pytest.mark.parametrize("source", [
+    {"platform": "desktop", "source": "cron"},
+    {"metadata": {"platform": "cron"}},
+    {"platform": "desktop", "metadata": {"source": " CRON "}},
+])
+def test_client_command_cron_veto_in_either_hook_carrier(monkeypatch, source):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    sid = f"cron-carrier-{source}"
+    question = "client:a Explain the queue implementation?"
+    bridge._on_pre_llm_call(**source, session_id=sid, user_message=question)
+    assert requests == []
+    assert sid not in bridge._session_scope_bindings
+    bridge._on_pre_llm_call(session_id=sid, user_message=question)
+    assert requests[-1][1]["vault_id"] == "vault-a"
+    bridge._on_post_api_request(**source, session_id=sid, finish_reason="stop",
+                                assistant_message=types.SimpleNamespace(content="private answer"))
+    assert writes == []
+
+
+@pytest.mark.parametrize("rule", [r"re:^client:a\b", r"re:^Explain\b"])
+def test_client_command_blacklist_checks_raw_and_stripped_prompt(monkeypatch, rule):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    monkeypatch.setattr(bridge, "_PROMPT_BLACKLIST_FILE", types.SimpleNamespace(read_text=lambda **kw: rule))
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    sid = f"command-blacklist-{rule}"
+    bridge._on_pre_llm_call(session_id=sid, user_message="client:a Explain the queue implementation?")
+    assert requests == []
+    assert sid not in bridge._session_scope_bindings
+
+
+@pytest.mark.parametrize("task", [None, "task-a"])
+def test_client_command_session_metadata_never_supplies_authority(monkeypatch, task):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw["vault_id"]))
+    sid = f"metadata-session-{task}"
+    common = {"task_id": task, "turn_id": 1}
+    prompt = "client:a Explain the queue implementation?"
+    reply = {"finish_reason": "stop", "assistant_message": types.SimpleNamespace(content="private answer")}
+    bridge._on_pre_llm_call(**common, metadata={"session_id": sid}, user_message=prompt)
+    bridge._on_post_api_request(**common, metadata={"session_id": "other"}, **reply)
+    assert requests == writes == []
+    bridge._on_pre_llm_call(**common, session_id=sid, metadata={"session_id": sid}, user_message=prompt)
+    assert requests[-1][1]["vault_id"] == "vault-a"
+    bridge._on_post_api_request(**common, session_id=sid, metadata={"session_id": "other"}, **reply)
+    requests.clear()
+    bridge._on_pre_llm_call(**common, metadata={"session_id": sid}, user_message="Explain the retry policy?")
+    bridge._on_post_api_request(**common, metadata={"session_id": sid}, **reply)
+    assert requests == writes == []
+
+
+@pytest.mark.parametrize("sid, alias", [(37, "37"), ("38", 38)])
+def test_client_command_session_id_type_must_match(monkeypatch, sid, alias):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw["vault_id"]))
+    prompt = "Explain the queue implementation?"
+    reply = {"finish_reason": "stop", "assistant_message": types.SimpleNamespace(content="answer")}
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message="client:a " + prompt)
+    assert requests[-1][1]["vault_id"] == "vault-a"
+    requests.clear()
+    bridge._on_post_api_request(session_id=alias, turn_id=1, **reply)
+    bridge._on_pre_llm_call(session_id=alias, turn_id=2, user_message=prompt)
+    bridge._on_post_api_request(session_id=sid, turn_id=2, **reply)
+    assert requests == writes == []
+    bridge._on_pre_llm_call(session_id=sid, turn_id=3, user_message=prompt)
+    bridge._on_post_api_request(session_id=sid, turn_id=3, **reply)
+    assert writes == ["vault-a"]
+
+
+@pytest.mark.parametrize("boundary", ["reset", "finalize", "idle"])
+@pytest.mark.parametrize("pending", [False, True])
+def test_client_command_lifecycle_checks_typed_session(monkeypatch, boundary, pending):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    requests, flushes = [], []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+    monkeypatch.setattr(bridge, "_flush_session_synthesis", lambda sid, **kw: flushes.append(sid))
+    sid = 671
+    registry = bridge._bdh_vault_registry_ids
+
+    def lifecycle(value):
+        if boundary == "reset":
+            bridge._on_session_reset(old_session_id=value)
+        elif boundary == "finalize":
+            bridge._on_session_finalize(session_id=value)
+        else:
+            bridge._on_session_idle(session_id=value)
+
+    def interleave():
+        lifecycle(str(sid))
+        return registry()
+
+    if pending:
+        monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", interleave)
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message="client:a Explain the queue implementation?")
+    monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", registry)
+    if not pending:
+        lifecycle(str(sid))
+    bridge._on_pre_llm_call(session_id=sid, turn_id=2, user_message="Explain the retry policy?")
+    assert [body["vault_id"] for path, body, _ in requests if path == "/api/query"] == ["vault-a"] * 2
+    assert flushes == []
+    lifecycle(sid)
+    assert flushes == [sid]
+    assert (str(sid) in bridge._session_scope_bindings) == (boundary == "idle")
+    bridge._forget_session_scope(sid)
+
+
+@pytest.mark.parametrize("client_id", ["a", "443200"])
+@pytest.mark.parametrize("prefix", ["https://", "http://", "https://example.org/", "my-"])
+def test_client_command_keeps_numeric_prose_after_port(client_id, prefix):
+    parts = [f"See {prefix}client:443", "200 OK is expected."]
+    assert bridge.client_command.without_selector(parts, client_id) == " ".join(parts)
+
+
+def test_client_command_joins_only_standalone_selector_in_split_reply():
+    parts = ["> client:443", "200 Check https://", "client:443", "200 OK is expected."]
+    assert bridge.client_command.without_selector(parts, "443200") == (
+        "Check https://client:443 200 OK is expected."
+    )
+
+
+@pytest.mark.parametrize("split_host", [False, True])
+@pytest.mark.parametrize("prose", ["Done.", "Then read the status."])
+def test_client_command_preserves_prose_after_split_url(prose, split_host):
+    parts = ["> client:a Check https://", "client:8443/health"]
+    parts = (parts if split_host else ["".join(parts)]) + [prose]
+    assert bridge.client_command.without_selector(parts, "a") == f"Check https://client:8443/health {prose}"
+
+
+def test_client_command_preserves_boundary_between_url_and_selector():
+    parts = ["See https://example.org", "client:a answer"]
+    assert bridge.client_command.without_selector(parts, "a") == "See https://example.org answer"
+
+
+@pytest.mark.parametrize("split", [8, 11, 17, 19])
+def test_client_command_preserves_split_url_after_quote(split):
+    url = "https://client:8443/health"
+    parts = ["> client:a Check " + url[:split], url[split:]]
+    assert bridge.client_command.without_selector(parts, "a") == "Check " + url
+
+
+def test_client_command_keeps_normal_separators_inside_ambiguous_path_text():
+    parts = ["Check https://client:8443/he", "alth"]
+    assert bridge.client_command.without_selector(parts, "a") == " ".join(parts)
+
+
+def test_client_command_preserves_urls_in_generated_text(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    url = "https://client:8443/health"
+    monkeypatch.setattr(bridge, "_rewrite_query", lambda msg, ctx: {
+        "should_retrieve": True, "store_candidate": True, "query": "client:a Check " + url,
+        "search_query": "client:a " + url, "sub_queries": [url],
+    })
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda query, **kw: writes.append((query, kw["user_prompt"])))
+    common = {"session_id": "command-url", "turn_id": 1}
+    bridge._on_pre_llm_call(**common, user_message="client:a Explain the health endpoint?")
+    bridge._on_post_api_request(**common, finish_reason="stop",
+                                assistant_message=types.SimpleNamespace(content="> client:a Check " + url))
+    assert requests[-1][1]["query"] == "Check " + url
+    assert "client:a" not in json.dumps(requests)
+    assert writes == [("Check " + url, "Check " + url)]
+
+
+def test_client_command_drops_generated_selectors_from_all_query_fields(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(bridge, "_rewrite_query", lambda msg, ctx: {
+        "should_retrieve": True, "store_candidate": True, "query": "client:a " + msg,
+        "search_query": "client:a search terms", "sub_queries": ["client:a queue"],
+    })
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda query, **kw: writes.append(query))
+    question = "Explain the queue implementation?"
+    common = {"session_id": "rewrite-echo", "turn_id": 1, "vault_id": "vault-a"}
+    bridge._on_pre_llm_call(**common, user_message="client:a " + question)
+    bridge._on_post_api_request(**common, finish_reason="stop",
+                                assistant_message=types.SimpleNamespace(content="answer"))
+    assert requests[-1][1]["query"] == question
+    assert "client:a" not in json.dumps(requests)
+    assert writes == [question]
+
+
+@pytest.mark.parametrize("answer", [
+    "> client:client-a answer",
+    [{"text": "> cli"}, {"text": "ent:client-a answer"}],
+    [{"text": "> client:cli"}, {"text": "ent-a"}, {"text": "answer"}],
+    "answer", "client:client-a answer", [{"text": "client:client-a"}, {"text": "answer"}],
+    [{"text": "cli"}, {"text": "ent:client-a"}, {"text": "answer"}],
+    [{"text": "client:cli"}, {"text": "ent-a"}, {"text": "answer"}],
+])
+def test_client_command_scope_propagates_through_write_buffer_and_synthesis(monkeypatch, answer):
+    _enable_synth(monkeypatch, min_turns=1)
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+    calls = []
+
+    def fake_sync(*args, **kwargs):
+        calls.append(("read", kwargs))
+        return {"response": ""}
+
+    def fake_async(*args, **kwargs):
+        calls.append(("write", kwargs))
+        _complete_fake_write(kwargs)
+
+    monkeypatch.setattr(bridge, "_bdh_query_sync", fake_sync)
+    monkeypatch.setattr(bridge, "_bdh_query_async", fake_async)
+    bridge._on_pre_llm_call(
+        session_id="client-command-synthesis",
+        turn_id=1,
+        user_message="client:client-a Store this durable architecture decision.",
+    )
+    bridge._on_post_api_request(
+        session_id="client-command-synthesis",
+        turn_id=1,
+        finish_reason="stop",
+        assistant_message=type("Message", (), {"content": answer})(),
+    )
+
+    buffered = bridge._session_buffers["client-command-synthesis"][0]
+    bridge._on_session_finalize(session_id="client-command-synthesis")
+    writes = [kwargs for _, kwargs in calls if kwargs.get("source") == "assistant_response"]
+    syntheses = [kwargs for _, kwargs in calls if kwargs.get("source") == "session_synthesis"]
+
+    assert buffered["user"] == "Store this durable architecture decision."
+    assert buffered["assistant"] == writes[0]["user_prompt"] == "answer"
+    assert "client:client-a" not in syntheses[0]["user_prompt"]
+    assert buffered["vault_id"] == "vault-a"
+    assert len(writes) == len(syntheses) == 1
+    assert writes[0]["vault_id"] == syntheses[0]["vault_id"] == "vault-a"
+
+
+def test_client_command_session_reuses_scope_when_selector_is_omitted(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    resolver_calls = []
+    _set_vault_resolver(monkeypatch, lambda ctx: resolver_calls.append(ctx) or {"vault_id": "core"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    requests = []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+    reads = []
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: reads.append(kwargs) or {"response": ""},
+    )
+    common = {
+        "session_id": "command-scope-reuse",
+        "parent_session_id": "parent-1",
+        "platform": "discord",
+        "sender_id": "user-1",
+    }
+
+    bridge._on_pre_llm_call(
+        **common,
+        turn_id=1,
+        user_message="client:client-a Explain the project architecture in detail?",
+    )
+    bridge._on_pre_llm_call(
+        **common,
+        turn_id=2,
+        user_message="Continue explaining the project architecture in detail?",
+    )
+
+    assert resolver_calls == []
+    assert [read["vault_id"] for read in reads] == ["vault-a", "vault-a"]
+    assert [endpoint for endpoint, _, _ in requests] == ["/api/vaults", "/api/vaults"]
+    writes = []
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    bridge._on_post_api_request(**common, turn_id=2, finish_reason="stop",
+                                assistant_message=type("Message", (), {"content": "answer"})())
+    assert [write["vault_id"] for write in writes] == ["vault-a"]
+
+
+@pytest.mark.parametrize("response", [{"vaults": [{"id": "core"}]},
+                                      {"error": "failed", "vaults": [{"id": "vault-a"}]}])
+def test_client_command_followup_revalidates_registry(monkeypatch, response):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    sid = "registry-change"
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message="client:a Explain the queue implementation?")
+    assert [endpoint for endpoint, _, _ in requests] == ["/api/vaults", "/api/query"]
+    requests.clear()
+    monkeypatch.setattr(bridge, "_bdh_request", lambda endpoint, *a, **kw: requests.append(endpoint) or response)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: requests.append("write"))
+    bridge._on_pre_llm_call(session_id=sid, turn_id=2, user_message="How should we handle retries?")
+    bridge._on_post_api_request(session_id=sid, turn_id=2, finish_reason="stop",
+                                assistant_message=type("Message", (), {"content": "answer"})())
+    assert requests == ["/api/vaults"]
+    assert sid not in bridge._session_buffers
+
+
+@pytest.mark.parametrize("case", ["restart", "restart-blocks", "reset-during-resolution",
+                                  "parent-padding", "parent-shadow", "sender-padding",
+                                  "removed", "remapped", "parent_session", "parent-changed",
+                                  "parent-case", "parent-int", "parent-metadata", "sender-case",
+                                  "sender", "vault", "client", "metadata-only"])
+def test_client_command_followup_refuses_untrusted_scope(monkeypatch, case):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "platform:chat|sender:b": "vault-b"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    requests = []
+    _set_registry_request(monkeypatch, ["core", "vault-a", "vault-b"], requests)
+    sid = "followup-" + case
+    command = "client:a Explain the queue implementation?"
+    common = dict(session_id=sid, platform="chat", sender_id="a")
+    if case.startswith("parent"):
+        common["parent_session_id"] = 1 if case == "parent-int" else "parent-1"
+    bridge._on_pre_llm_call(**common, user_message=command, turn_id=1)
+    assert bridge._session_scope_bindings[sid]["vault_id"] == "vault-a"
+    requests.clear()
+    history = []
+    if case.startswith("restart"):
+        bridge._session_scope_bindings.clear()
+        prior = command if case == "restart" else [{"text": "cli"}, {"text": command[3:]}]
+        history = [{"role": "user", "content": prior}, {"role": "assistant", "content": "answer"}]
+    elif case == "reset-during-resolution":
+        resolve = bridge._resolve_hook_scope
+
+        def reset_while_resolving(kwargs, **options):
+            bridge._forget_session_scope(sid)
+            return resolve(kwargs, **options)
+
+        monkeypatch.setattr(bridge, "_resolve_hook_scope", reset_while_resolving)
+    elif case in ("removed", "remapped"):
+        mapping = {} if case == "removed" else {"client:a": "vault-b"}
+        monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_JSON", json.dumps(mapping))
+    elif case == "parent-changed":
+        common["parent_session_id"] = "parent-2"
+    elif case == "parent-padding":
+        common["parent_session_id"] = " parent-1 "
+    elif case == "parent-shadow":
+        common["metadata"] = {"parent_session_id": " parent-1 "}
+    elif case == "sender-padding":
+        common["sender_id"] = "a "
+    elif case == "parent-case":
+        common["parent_session_id"] = "PARENT-1"
+    elif case == "parent-int":
+        common["parent_session_id"] = 2
+    elif case == "parent-metadata":
+        common.pop("parent_session_id")
+        common["metadata"] = {"parent_session_id": "parent-2"}
+    elif case == "sender-case":
+        common["sender_id"] = "A"
+    elif case == "metadata-only":
+        common.pop("sender_id")
+        common.update(vault_id="vault-a", metadata={"sender_id": "b"})
+    else:
+        field = case + "_id"
+        common[field] = "vault-a" if case == "vault" else "a"
+        common["metadata"] = {field: "vault-b" if case == "vault" else "b"}
+    bridge._on_pre_llm_call(**common, turn_id=2, conversation_history=history,
+                            user_message="Explain the retry policy in more detail?")
+    writes = []
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    bridge._on_post_api_request(session_id=sid, turn_id=2, finish_reason="stop",
+                                assistant_message=type("Message", (), {"content": "answer"})())
+    assert requests == writes == []
+    assert sid not in bridge._session_buffers
+
+
+@pytest.mark.parametrize("blocks", [
+    ["client:a", "Explain the queue?"], ["cli", "ent:a", "Explain the queue?"],
+    ["client:", "a", "Explain the queue?"], ["cli", "ent:a", "cli", "ent:a", "Explain the queue?"],
+])
+def test_client_command_removes_echo_without_losing_block_text(blocks):
+    parts = bridge.client_command.text_parts([{"text": part} for part in blocks])
+    assert bridge.client_command.without_selector(parts, "a") == "Explain the queue?"
+
+
+@pytest.mark.parametrize("blocks", [["cli", "tools"], ["client:a", "cli", "tools"]])
+def test_client_command_preserves_body_block_separators(blocks):
+    assert bridge.client_command.without_selector(blocks, "a") == "cli tools"
+
+
+@pytest.mark.parametrize("initial_vault", [None, "vault-a"])
+def test_client_command_cannot_be_inherited_mid_resolution(monkeypatch, initial_vault):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    sid = f"binding-race-{initial_vault}"
+    if initial_vault:
+        bridge._remember_turn_state({"session_id": sid, "turn_id": 0, "vault_id": initial_vault}, "prior")
+    resolve = bridge._resolve_hook_scope
+
+    def interleave(fields, **kwargs):
+        if fields.get("turn_id") == 1:
+            bridge._on_pre_llm_call(session_id=sid, turn_id=2,
+                                    user_message="client:a Explain the queue implementation?")
+        return resolve(fields, **kwargs)
+
+    monkeypatch.setattr(bridge, "_resolve_hook_scope", interleave)
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1,
+                            user_message="What is the ordinary deployment schedule?")
+    assert bridge._turn_states[(sid, "2")]["vault_id"] == "vault-a"
+    assert bridge._turn_states[(sid, "1")]["scope_error"]
+    assert [path for path, _, _ in requests] == ["/api/vaults", "/api/query"]
+
+
+@pytest.mark.parametrize("failure", [UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid"), RuntimeError()])
+def test_client_command_map_failure_revokes_pending_state(monkeypatch, failure):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "client:b": "vault-b"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    sid = f"pending-command-{type(failure).__name__}"
+    bridge._on_pre_llm_call(session_id=sid, user_message="client:a Explain the queue implementation?")
+    assert bridge._turn_states[sid]["vault_id"] == "vault-a"
+    requests.clear()
+
+    def unreadable(*args, **kwargs):
+        raise failure
+
+    with monkeypatch.context() as broken:
+        broken.setenv("BDH_VAULT_SCOPE_MAP_FILE", "synthetic-map.json")
+        broken.setattr(bridge.Path, "read_text", unreadable)
+        bridge._on_pre_llm_call(session_id=sid, user_message="client:b Explain the private deployment?")
+    assert not bridge._turn_states.get(sid, {}).get("vault_resolved")
+    bridge._on_post_api_request(session_id=sid, finish_reason="stop",
+                                assistant_message=type("Message", (), {"content": "private reply"})())
+    assert writes == requests == []
+    assert sid not in bridge._session_buffers
+
+
+def test_client_command_superseded_registry_result_cannot_restore_write_state(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    sid = "superseded-command"
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+
+    def interleave():
+        bridge._on_pre_llm_call(session_id=sid, user_message="client:missing Explain the other queue?")
+        return {"vault-a"}
+
+    monkeypatch.setattr(bridge, "_bdh_vault_registry_ids", interleave)
+    bridge._on_pre_llm_call(session_id=sid, user_message="client:a Explain the queue implementation?")
+    assert bridge._turn_states[sid]["scope_error"]
+    assert sid not in bridge._session_scope_bindings
+    assert requests == []
+
+
+def test_client_command_checks_existing_hook_vault_before_registry(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+    sid = "hook-bound"
+    bridge._remember_turn_state({"session_id": sid, "vault_id": "vault-b"}, "prior")
+    bridge._on_pre_llm_call(session_id=sid, user_message="client:a Explain the queue implementation?")
+    assert bridge._turn_states[sid]["scope_error"]
+    assert requests == []
+
+
+def test_later_conflicting_client_command_cannot_retarget_session(monkeypatch):
+    _set_scope_map(
+        monkeypatch,
+        {"client:client-a": "vault-a", "client:client-b": "vault-b"},
+    )
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+    reads = []
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: reads.append(kwargs) or {"response": ""},
+    )
+
+    bridge._on_pre_llm_call(
+        session_id="command-conflict-session",
+        turn_id=1,
+        user_message="client:client-a Explain the project architecture in detail?",
+    )
+    bridge._on_pre_llm_call(
+        session_id="command-conflict-session",
+        turn_id=2,
+        user_message="client:client-b Explain the other project in detail?",
+    )
+
+    assert [read["vault_id"] for read in reads] == ["vault-a"]
+    assert [endpoint for endpoint, _, _ in requests] == ["/api/vaults"]
+
+
+@pytest.mark.parametrize("field", ["client_id", "project_id", "workspace_id", "bdh_scope_id",
+                                   "platform", "sender_id", "chat_id", "thread_id", "parent_session_id"])
+def test_client_command_rejects_shadowed_scope(monkeypatch, field):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "project:a": "vault-a",
+                                 "workspace:a": "vault-a", "scope:a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    sid = f"shadow-{field}"
+    bridge._on_pre_llm_call(
+        session_id=sid, user_message="client:a Explain the queue implementation?",
+        metadata={field: "b"}, **{field: "a"},
+    )
+    assert requests == []
+    assert bridge._turn_states[sid]["scope_error"]
+    assert sid not in bridge._session_scope_bindings
+
+
+@pytest.mark.parametrize("field", ["vault_id", "bdh_vault_id", "project_id", "sender_id"])
+def test_client_command_rejects_nontext_map_fields(monkeypatch, field):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    bridge._on_pre_llm_call(session_id="malformed-field", metadata={field: 2},
+                            user_message="client:a Explain the queue implementation?")
+    assert requests == []
+    assert bridge._turn_states["malformed-field"]["scope_error"]
+
+
+@pytest.mark.parametrize("resolver", [False, True])
+def test_client_command_rejects_malformed_project_overlay(monkeypatch, tmp_path, resolver):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "project:p": ""})
+    mapping = tmp_path / "scope.json"
+    mapping.write_text(json.dumps({"project:p": "vault-a"}), encoding="utf-8")
+    monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_FILE", str(mapping))
+    if resolver:
+        _set_vault_resolver(monkeypatch, lambda ctx: pytest.fail("unexpected resolver call"))
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    bridge._on_pre_llm_call(session_id="bad-project", project_id="p",
+                            user_message="client:a Explain the queue implementation?")
+    assert requests == []
+    assert bridge._turn_states["bad-project"]["scope_error"]
+
+
+def test_client_command_checks_metadata_identity_even_without_top_level_sender(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "platform:chat|sender:b": "vault-b"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+    bridge._on_pre_llm_call(
+        session_id="identity-metadata", user_message="client:a Explain the queue implementation?",
+        platform="chat", metadata={"sender_id": "b", "client_id": "A"},
+    )
+    assert requests == []
+    assert bridge._turn_states["identity-metadata"]["scope_error"]
+
+
+def test_client_command_conflicting_with_explicit_vault_fails_before_request(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+
+    bridge._on_pre_llm_call(
+        session_id="command-explicit-vault-conflict",
+        vault_id="vault-b",
+        user_message="client:client-a Explain the project architecture in detail?",
+    )
+
+    assert requests == []
+    state = bridge._turn_states["command-explicit-vault-conflict"]
+    assert state["scope_error"]
+
+
+@pytest.mark.parametrize("response", [
+    None,
+    {"error": "registry unavailable", "vaults": [{"id": "vault-a"}]},
+    {"ok": False, "vaults": [{"id": "vault-a"}]},
+    {"success": False, "vaults": [{"id": "vault-a"}]},
+    {"vaults": [{"id": " vault-a "}]},
+])
+def test_client_command_fails_closed_when_registry_is_unavailable(monkeypatch, response):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    requests = []
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_request",
+        lambda endpoint, payload=None, **kwargs: requests.append(endpoint) or response,
+    )
+
+    bridge._on_pre_llm_call(
+        session_id="command-registry-unavailable",
+        user_message="client:client-a Explain the project architecture in detail?",
+    )
+
+    assert requests == ["/api/vaults"]
+    state = bridge._turn_states["command-registry-unavailable"]
+    assert state["scope_error"]
+    assert state["vault_resolved"] is False
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["client:", "client:client-a", "client:bad/id Explain this"],
+)
+def test_malformed_or_empty_client_command_fails_without_bdh_request(monkeypatch, message):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+
+    bridge._on_pre_llm_call(
+        session_id=f"malformed-command-{len(message)}",
+        user_message=message,
+    )
+
+    assert requests == []
 

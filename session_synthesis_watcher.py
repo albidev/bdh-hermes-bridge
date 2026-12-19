@@ -18,6 +18,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from client_command import unsafe_for_session_replay
 from session_idle import SessionIdleWatcher
 from synthesis_ledger import SynthesisLedger
 from synthesis_scope import (
@@ -444,12 +445,21 @@ class TranscriptIdleWatcher:
                 if not owner:
                     return []
                 profile, surface = owner
-                rows = db.execute(
-                    "SELECT role, content, finish_reason FROM messages "
-                    "WHERE session_id = ? AND active = 1 "
+                # The transcript cannot prove the live hook's authorization.
+                # Even an inactive command may scope later, unmarked turns.
+                # Check before pairing, truncation and the default-Core gate.
+                rows = []
+                for role, content, finish_reason, active in db.execute(
+                    "SELECT role, content, finish_reason, active FROM messages "
+                    "WHERE session_id = ? AND (role = 'user' OR (active = 1 AND role = 'assistant')) "
                     "ORDER BY id",
                     (session_id,),
-                ).fetchall()
+                ):
+                    if role == "user" and unsafe_for_session_replay(content):
+                        logger.info("[synthesis-scope] standalone replay skipped: unverified command scope")
+                        return []
+                    if active == 1:
+                        rows.append((role, content, finish_reason))
         except sqlite3.Error as exc:
             self._report_db_error(target_db, "invalid_or_unreadable", type(exc).__name__)
             return []

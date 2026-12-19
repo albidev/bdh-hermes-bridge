@@ -199,6 +199,59 @@ def test_registry_is_ignored_when_the_policy_disables_it():
 # Watcher behaviour
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("answered", [True, False])
+@pytest.mark.parametrize("content,active", [
+    ("  client:a Explain the queue?", 1),
+    ("client:a Explain the queue?", 0),  # selector compacted out of active history
+    ("client:bad/id unsafe request", 1),
+    ("client:a client:b ambiguous", 1),
+    ("client:a @client-b conflicting actor", 1),
+    ("\x00json:" + json.dumps([{"type": "text", "text": "client:a Explain this"}]), 1),
+    ("\x00json:" + json.dumps([{"text": "cli"}, {"text": "ent:a Explain this"}]), 1),
+])
+def test_standalone_session_refuses_client_command_replay(tmp_path, monkeypatch, content, active, answered):
+    db_path = tmp_path / "state.db"
+    _db(db_path, source="desktop", profile_name="default")
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({
+        "version": 2, "allow_default_core_sessions": True, "allow_room_registry": False,
+        "mention_prefixes": {"client-b": "vault-b"},
+    }), encoding="utf-8")
+    monkeypatch.setenv("BDH_SYNTHESIS_POLICY_FILE", str(policy))
+    watcher = TranscriptIdleWatcher(db_path=db_path, state_path=tmp_path / "idle.json")
+    assert watcher.rebuild_turns("s1")[0]["vault_id"] == "core"
+    # Reject both answered commands with unmarked follow-ups and incomplete turns.
+    db = sqlite3.connect(db_path)
+    try:
+        if answered:
+            db.execute("UPDATE messages SET content = ?, active = ? WHERE id = 1", (content, active))
+        else:
+            db.execute("INSERT INTO messages VALUES (7, 's1', 'user', ?, 'stop', ?)", (content, active))
+        db.commit()
+    finally:
+        db.close()
+    assert watcher.rebuild_turns("s1") == []
+    assert watcher._eligible("s1") is None
+    monkeypatch.setattr(watcher, "_ensure_bridge", lambda: pytest.fail("unexpected synthesis"))
+    watcher._on_idle("s1")
+
+
+def test_standalone_session_allows_nonleading_client_command_example(tmp_path, monkeypatch):
+    db_path = tmp_path / "state.db"
+    _db(db_path, source="desktop", profile_name="default")
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"version": 2, "allow_default_core_sessions": True,
+                                  "allow_room_registry": False}), encoding="utf-8")
+    monkeypatch.setenv("BDH_SYNTHESIS_POLICY_FILE", str(policy))
+    watcher = TranscriptIdleWatcher(db_path=db_path, state_path=tmp_path / "idle.json")
+    content = "\x00json:" + json.dumps([{"text": "Please document this syntax: "},
+                                       {"text": "client:a is a literal example."}])
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE messages SET content = ? WHERE id = 1", (content,))
+    db.close()
+    assert watcher.rebuild_turns("s1")[0]["vault_id"] == "core"
+
+
 def test_watcher_rebuilds_conservative_pairs(tmp_path, monkeypatch):
     db_path = tmp_path / "state.db"; _db(db_path)
     monkeypatch.setenv("BDH_SYNTHESIS_POLICY_FILE", str(tmp_path / "absent.json"))

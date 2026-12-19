@@ -145,8 +145,9 @@ omits `vault_id` and BDH applies its configured default.
 
 ## Deterministic client/project vault scope
 
-Automatic retrieval resolves the BDH vault without inspecting or guessing from
-the natural-language message. Resolution order is:
+Automatic retrieval does not infer an authoritative client scope from arbitrary
+prose. An explicit leading command selector is handled by the dedicated
+command-scope path below; otherwise deterministic resolution follows this order:
 
 1. direct `vault_id` or `bdh_vault_id` supplied by the caller;
 2. explicit structured `bdh_scope_id`, `project_id`, `client_id`, or
@@ -188,6 +189,78 @@ be rejected. Partial or conflicting mapped scopes fail closed and are never
 overridden by the resolver. A malformed matching map entry also blocks
 resolver fallback. If a scope map cannot be loaded, a configured resolver is
 not consulted to bypass that map error.
+
+### Explicit client command selector
+
+Prefix a request with the documented selector `client:<id>`:
+
+```text
+client:client-a What does the Storeden integration do?
+```
+
+The case-sensitive `client:` prefix is recognized only at the beginning of the
+message (after whitespace), with an ID that starts with an ASCII letter/digit
+and continues with letters/digits, `.`, `_`, or `-`. IDs use the scope map's
+case-insensitive key matching.
+Repeated leading selectors are accepted only when they name the same client;
+malformed, empty, conflicting, or unmapped selectors fail closed. The selector
+uses the existing scope map (`client:client-a` → a BDH vault ID), not the
+pluggable resolver, and the mapped ID is checked against the live `GET
+/api/vaults` registry before any automatic `/api/query`. An unknown selector
+causes no BDH request. Conflicting scope or identity fields in the hook and
+its metadata are rejected. A malformed matching entry in either map source
+blocks the command even if the other source has a valid entry for that key.
+An unregistered ID, an unavailable registry, or a
+registry error (even alongside a vault list) prevents the query. Registry IDs
+must match literally. On later turns, conflicting hook fields still block the
+request, even when the selector is omitted. Bound follow-ups recheck the
+static mapping and the live registry on every turn without consulting the
+pluggable resolver. A changed or missing mapping, registry failure or removed
+vault blocks the turn. Supply map fields as unpadded strings. Stable IDs
+such as `parent_session_id` and `sender_id` must match the binding exactly
+when supplied, whether in hook fields or metadata.
+
+Commands require a top-level `session_id` in both hooks. A `task_id` cannot
+replace it. The session ID must keep its type and value across hooks and
+turns. A session ID in metadata must match the top-level ID; metadata
+alone cannot authorize a session or trigger fallback to the default vault.
+For overlapping requests in one session, pass a distinct `turn_id` to both
+hooks for each request. Without it, the bridge has only one pending slot per
+session and the caller must serialize turns. Starting a new turn revokes the
+previous slot before reading the map or contacting the registry.
+While the first client command is being validated, the bridge skips automatic
+reads and writes for overlapping turns in that session. Retry those turns once
+the binding is established.
+The bridge checks the binding again after rewriting and before admitting
+a write. Reset or finalize invalidates pending turns, not requests already
+admitted for dispatch. Those finish against their original vault.
+
+Bindings are in memory. After a restart, repeat the selector before continuing.
+If the supplied user history contains a command but the binding is gone, the
+bridge skips automatic reads and writes until a fresh command is validated.
+It never restores permissions from history. If the caller omits or truncates
+history, the bridge cannot detect an earlier command after restart.
+
+Hermes receives the user's original chat message unchanged. The prefix is
+removed from the bridge's retrieval query, per-turn write
+and session-synthesis buffer. In command sessions the bridge also removes
+selector tokens from generated query variants and assistant replies, including
+Markdown quotes. The bridge preserves the usual spaces between assistant text
+blocks except inside selector echoes and split `https://client:port` or
+`http://client:port` authorities. It does not reconstruct arbitrary URL paths
+across blocks. A conflicting scope in the post-hook blocks both the write
+and synthesis buffering. On commands and bound follow-ups, the rewriter receives only the
+current request without the prefix. Raw history can include rejected turns
+and replies with no verified scope. The selector is not added as
+system-prompt routing metadata. A
+free-form mention does not activate this command selector. The separate
+optional semantic retrieval overlay remains retrieval-only and unchanged; it
+does not authorize writes.
+
+Only in-process synthesis has the verified session binding. The standalone
+session watcher skips the entire session if a stored user message starts with
+`client:`, even for malformed or inactive commands. It cannot safely choose a
+destination from the transcript or fall back to `core` for later turns.
 
 ### Optional vault resolver
 
@@ -294,6 +367,10 @@ Hermes passes scheduled-agent calls to plugins with `platform="cron"`. The bridg
 - cron responses do **not** enter the asynchronous BDH write/neurogenesis path;
 - the policy is enforced at both `pre_llm_call` and `post_api_request`, so it does not depend on prompt wording or the job's loaded skills;
 - an agent cron may opt in explicitly by placing `[BDH:ALLOW-CRON]` in its own prompt.
+
+Either `platform` or `source` identifying a cron in the hook or its metadata
+triggers this policy. Before any registry lookup, the bridge also checks the
+prompt blacklist against both the original command and its stripped request.
 
 The opt-in is intentionally visible and per-job. The default for operational, news, social, watchdog, and maintenance crons is no BDH traffic. The dedicated `no_agent` BDH consolidation script remains independent from this bridge policy.
 
