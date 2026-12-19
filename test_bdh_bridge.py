@@ -3310,8 +3310,7 @@ def test_resolver_abstention_reuses_bound_vault_before_profile_default(monkeypat
 
 
 @pytest.mark.parametrize(
-    "second_scope",
-    [{"bdh_scope_required": True}, {"project_id": "unmapped-project"}],
+    "second_scope", [{"bdh_scope_required": True}],
 )
 def test_resolver_abstention_reuses_binding_before_scope_error(monkeypatch, second_scope):
     _set_scope_map(monkeypatch, {})
@@ -3345,6 +3344,37 @@ def test_resolver_abstention_reuses_binding_before_scope_error(monkeypatch, seco
     assert [request["vault_id"] for request in requests] == ["client-a", "client-a"]
 
 
+def test_resolver_abstention_does_not_reuse_binding_for_new_unmapped_scope(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    resolver_calls = []
+    requests = []
+
+    def resolve(_context):
+        resolver_calls.append(None)
+        return {"vault_id": "client-a"} if len(resolver_calls) == 1 else None
+
+    _set_vault_resolver(monkeypatch, resolve)
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: requests.append(kwargs) or {"response": ""},
+    )
+    message = "Explain the architecture choices for this project in detail."
+
+    bridge._on_pre_llm_call(
+        session_id="resolver-new-unmapped-scope", turn_id=1, user_message=message
+    )
+    bridge._on_pre_llm_call(
+        session_id="resolver-new-unmapped-scope",
+        turn_id=2,
+        user_message=message,
+        project_id="different-unmapped-project",
+    )
+
+    assert len(resolver_calls) == 2
+    assert [request["vault_id"] for request in requests] == ["client-a"]
+
+
 def test_explicit_vault_and_unique_scope_map_precede_resolver(monkeypatch):
     _set_scope_map(monkeypatch, {"project:mapped": "map-vault"})
     resolver_calls = []
@@ -3364,6 +3394,42 @@ def test_explicit_vault_and_unique_scope_map_precede_resolver(monkeypatch):
     assert explicit["vault_id"] == "explicit-vault"
     assert metadata_explicit["vault_id"] == "metadata-vault"
     assert mapped["vault_id"] == "map-vault"
+    assert resolver_calls == []
+
+
+def test_complete_explicit_match_precedes_invalid_unprefixed_alias(monkeypatch):
+    _set_scope_map(monkeypatch, {"project:acme": "vault-a", "acme": ""})
+    resolver_calls = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: resolver_calls.append(context) or {"vault_id": "resolver-vault"},
+    )
+
+    resolution = bridge._resolve_hook_scope({"project_id": "acme"})
+
+    assert resolution["vault_id"] == "vault-a"
+    assert resolver_calls == []
+
+
+def test_complete_explicit_match_precedes_invalid_identity_entry(monkeypatch):
+    _set_scope_map(
+        monkeypatch,
+        {
+            "project:acme": "vault-a",
+            "platform:discord|sender:user-1": "",
+        },
+    )
+    resolver_calls = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: resolver_calls.append(context) or {"vault_id": "resolver-vault"},
+    )
+
+    resolution = bridge._resolve_hook_scope(
+        {"project_id": "acme", "platform": "discord", "sender_id": "user-1"}
+    )
+
+    assert resolution["vault_id"] == "vault-a"
     assert resolver_calls == []
 
 
@@ -3395,6 +3461,30 @@ def test_partial_or_identity_map_evidence_cannot_be_overridden(
     )
 
     resolution = bridge._resolve_hook_scope(hook_kwargs)
+
+    assert resolution["vault_id"] is None
+    assert resolution["error"]
+    assert resolver_calls == []
+
+
+def test_malformed_identity_map_entry_cannot_be_overridden_by_resolver(monkeypatch):
+    _set_scope_map(
+        monkeypatch,
+        {"platform:discord|sender:user-1": ""},
+    )
+    resolver_calls = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: resolver_calls.append(context) or {"vault_id": "resolver-vault"},
+    )
+
+    resolution = bridge._resolve_hook_scope(
+        {
+            "project_id": "unmapped-project",
+            "platform": "discord",
+            "sender_id": "user-1",
+        }
+    )
 
     assert resolution["vault_id"] is None
     assert resolution["error"]

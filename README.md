@@ -157,10 +157,10 @@ the natural-language message. Resolution order is:
    identity match wins, while conflicting matches fail closed;
 4. the optional `BDH_VAULT_RESOLVER` only when the current turn has no matching
    map evidence and has an unmapped structured scope or no scope;
-5. after resolver abstention, reuse an existing session binding; without one,
-   preserve the original fail-closed error for an unmapped/required scope;
-   otherwise use `BDH_VAULT_ID`, then the BDH server default when no scope was
-   declared.
+5. after resolver abstention, a scope-free turn reuses any existing session
+   binding; otherwise preserve the original fail-closed error for an
+   unmapped/required scope; without either, use `BDH_VAULT_ID`, then the BDH
+   server default.
 
 Configure the map as an external JSON file (recommended) or inline JSON. Keys
 are explicit operator-defined identities and values are BDH vault IDs:
@@ -178,9 +178,9 @@ export BDH_VAULT_SCOPE_MAP_FILE=/path/to/bdh-vault-scopes.json
 ```
 
 An explicit project/client scope absent from the map still fails closed if the
-resolver is unset or abstains and the session has no existing binding; it never
-falls back to `BDH_VAULT_ID`. A bound session reuses its captured vault on
-resolver abstention. Set
+resolver is unset or abstains, even if the session has an existing binding; a
+new unresolved scope signal never retargets a bound session. A scope-free
+resolver abstention reuses the captured vault before considering defaults. Set
 `bdh_scope_required: true` (or `scope_required: true`) in structured hook
 metadata when a platform identity must be mapped and an unmapped identity must
 be rejected. Partial or conflicting mapped scopes fail closed and are never

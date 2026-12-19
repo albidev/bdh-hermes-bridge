@@ -935,8 +935,12 @@ def _scope_map_has_invalid_match(scope_map, candidates, allow_unprefixed=False):
         lookup_keys = [candidate]
         if allow_unprefixed and ":" in candidate:
             lookup_keys.append(candidate.split(":", 1)[1])
-        if any(key.casefold() in invalid_keys for key in lookup_keys):
-            return True
+        for lookup_key in lookup_keys:
+            normalized_key = lookup_key.casefold()
+            if normalized_key in invalid_keys:
+                return True
+            if scope_map is not None and normalized_key in scope_map:
+                break
     return False
 
 
@@ -976,7 +980,6 @@ def _profile_scoped_vault_resolver_spec():
 
 def _vault_resolver_input(kwargs):
     """Build the resolver's allowlisted, message-free hook context."""
-    metadata = kwargs.get("metadata")
     context = {}
     for field in _VAULT_RESOLVER_FIELDS:
         if field in _VAULT_RESOLVER_METADATA_FIELDS:
@@ -1120,6 +1123,10 @@ def _resolve_hook_scope(kwargs):
             if invalid_map_error is not None:
                 return invalid_map_error
         if not scope_map:
+            if _scope_map_has_invalid_match(scope_map, identity):
+                invalid_map_error = _scope_map_entry_failure()
+                if invalid_map_error is not None:
+                    return invalid_map_error
             error = {
                 "vault_id": None,
                 "scope_key": None,
@@ -1231,6 +1238,16 @@ def _bind_session_scope(kwargs, resolution):
             if (
                 resolution.get("resolver_abstained")
             ):
+                explicit, identity = _scope_candidates(kwargs)
+                if explicit or identity:
+                    if resolution.get("error"):
+                        return resolution
+                    return {
+                        **resolution,
+                        "vault_id": None,
+                        "scoped": True,
+                        "error": "session has a new unresolved scope",
+                    }
                 return {
                     **resolution,
                     "vault_id": existing["vault_id"],
