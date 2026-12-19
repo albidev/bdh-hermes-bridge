@@ -1283,33 +1283,35 @@ def _client_command_error(reason):
     }
 
 
-def _explicit_hook_vault_values(kwargs):
-    values = []
-    for key in ("vault_id", "bdh_vault_id"):
-        value = _scope_text(kwargs.get(key))
-        if value:
-            values.append(value)
-    metadata = kwargs.get("metadata")
-    if isinstance(metadata, dict):
-        for key in ("vault_id", "bdh_vault_id"):
-            value = _scope_text(metadata.get(key))
-            if value:
-                values.append(value)
-    return values
-
-
-def _command_fields_conflict(kwargs, client_id, vault_id):
-    """Check both hook carriers on the command and every bound follow-up."""
+def _command_binding_context(kwargs, client_id, vault_id):
+    """Capture the same stable fields we will compare on every follow-up."""
     metadata = kwargs.get("metadata")
     if not isinstance(metadata, dict):
         metadata = {}
-    for field in _VAULT_RESOLVER_METADATA_FIELDS | _VAULT_RESOLVER_IDENTITY_FIELDS:
-        values = {_scope_text(source.get(field)) for source in (kwargs, metadata)}
-        if field == "client_id":
-            values.add(client_id)
-        if len({value.casefold() for value in values if value}) > 1:
-            return True
-    return any(value != vault_id for value in _explicit_hook_vault_values(kwargs))
+    context = {"client_id": client_id.casefold()}
+    for field in (*_VAULT_RESOLVER_BINDING_FIELDS, "vault_id", "bdh_vault_id"):
+        for source in (kwargs, metadata):
+            value = source.get(field)
+            if value is None:
+                continue
+            if isinstance(value, str):
+                value = value.strip()
+                if not value:
+                    continue
+                # Only the client key is case-insensitive. Parent and sender
+                # IDs are opaque and must not alias on a case-only change.
+                if field == "client_id":
+                    value = value.casefold()
+            elif field not in ("session_id", "parent_session_id") or type(value) is not int:
+                return None
+            if field in ("vault_id", "bdh_vault_id"):
+                if value != vault_id:
+                    return None
+                continue
+            if field in context and context[field] != value:
+                return None
+            context[field] = value
+    return context
 
 
 def _resolve_client_command_scope(kwargs, client_id, *, binding=None):
@@ -1334,7 +1336,8 @@ def _resolve_client_command_scope(kwargs, client_id, *, binding=None):
         return scope_kwargs, _client_command_error("client selector is unknown or unmapped")
     mapped_vault_id = matches[0][0]
 
-    if _command_fields_conflict(kwargs, client_id, mapped_vault_id):
+    context = _command_binding_context(kwargs, client_id, mapped_vault_id)
+    if context is None:
         return scope_kwargs, _client_command_error("conflicting client command scope fields")
     for field in _VAULT_RESOLVER_IDENTITY_FIELDS:
         value = _hook_value(kwargs, field)
@@ -1370,19 +1373,20 @@ def _resolve_client_command_scope(kwargs, client_id, *, binding=None):
             "client command conflicts with the mapped platform identity"
         )
 
+    resolution = {**resolution, "command_client_id": client_id, "resolver_binding": context}
     # A follow-up must still agree with the static map. Only a fresh command
     # needs a registry lookup; _bind_session_scope rechecks binding identity.
     if binding is not None:
         if mapped_vault_id != binding["vault_id"]:
             return scope_kwargs, _client_command_error("bound client mapping changed")
-        return scope_kwargs, {**resolution, "command_client_id": client_id}
+        return scope_kwargs, resolution
 
     registry_ids = _bdh_vault_registry_ids()
     if registry_ids is None:
         return scope_kwargs, _client_command_error("BDH vault registry is unavailable or invalid")
     if mapped_vault_id not in registry_ids:
         return scope_kwargs, _client_command_error("mapped vault is not registered in BDH")
-    return scope_kwargs, {**resolution, "command_client_id": client_id}
+    return scope_kwargs, resolution
 
 
 def _bdh_vault_registry_ids():
@@ -1425,13 +1429,9 @@ def _bind_session_scope(kwargs, resolution, *, expected_binding=None):
                 return resolution
             command_id = existing.get("command_client_id")
             if command_id:
-                if _command_fields_conflict(kwargs, command_id, existing["vault_id"]):
-                    return _client_command_error("conflicting bound client scope fields")
-                bound = existing["resolver_binding"]
-                for field in _VAULT_RESOLVER_IDENTITY_FIELDS | _VAULT_RESOLVER_METADATA_FIELDS:
-                    value = _hook_value(kwargs, field)
-                    if value and value.casefold() != bound.get(field, "").casefold():
-                        return _client_command_error("session has a new unresolved scope")
+                current = _command_binding_context(kwargs, command_id, existing["vault_id"])
+                if not _resolver_binding_matches(existing, current):
+                    return _client_command_error("session has a new unresolved scope")
                 resolution = {**resolution, "command_client_id": command_id}
             unscoped_fallback = (
                 not resolution.get("error")
@@ -1478,7 +1478,7 @@ def _bind_session_scope(kwargs, resolution, *, expected_binding=None):
                 }
             if resolution.get("command_client_id") and not command_id:
                 existing["command_client_id"] = resolution["command_client_id"]
-                existing["resolver_binding"] = _vault_resolver_binding_context(_vault_resolver_input(kwargs))
+                existing["resolver_binding"] = resolution["resolver_binding"]
             return {
                 **resolution,
                 "vault_id": existing["vault_id"],

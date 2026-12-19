@@ -4222,6 +4222,7 @@ def test_client_command_session_reuses_scope_when_selector_is_omitted(monkeypatc
     )
     common = {
         "session_id": "command-scope-reuse",
+        "parent_session_id": "parent-1",
         "platform": "discord",
         "sender_id": "user-1",
     }
@@ -4248,7 +4249,8 @@ def test_client_command_session_reuses_scope_when_selector_is_omitted(monkeypatc
 
 
 @pytest.mark.parametrize("case", ["restart", "restart-blocks", "reset-during-resolution",
-                                  "removed", "remapped",
+                                  "removed", "remapped", "parent_session", "parent-changed",
+                                  "parent-case", "parent-int", "parent-metadata", "sender-case",
                                   "sender", "vault", "client", "metadata-only"])
 def test_client_command_followup_refuses_untrusted_scope(monkeypatch, case):
     _set_scope_map(monkeypatch, {"client:a": "vault-a", "platform:chat|sender:b": "vault-b"})
@@ -4258,6 +4260,8 @@ def test_client_command_followup_refuses_untrusted_scope(monkeypatch, case):
     sid = "followup-" + case
     command = "client:a Explain the queue implementation?"
     common = dict(session_id=sid, platform="chat", sender_id="a")
+    if case.startswith("parent"):
+        common["parent_session_id"] = 1 if case == "parent-int" else "parent-1"
     bridge._on_pre_llm_call(**common, user_message=command, turn_id=1)
     assert bridge._session_scope_bindings[sid]["vault_id"] == "vault-a"
     requests.clear()
@@ -4277,6 +4281,17 @@ def test_client_command_followup_refuses_untrusted_scope(monkeypatch, case):
     elif case in ("removed", "remapped"):
         mapping = {} if case == "removed" else {"client:a": "vault-b"}
         monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_JSON", json.dumps(mapping))
+    elif case == "parent-changed":
+        common["parent_session_id"] = "parent-2"
+    elif case == "parent-case":
+        common["parent_session_id"] = "PARENT-1"
+    elif case == "parent-int":
+        common["parent_session_id"] = 2
+    elif case == "parent-metadata":
+        common.pop("parent_session_id")
+        common["metadata"] = {"parent_session_id": "parent-2"}
+    elif case == "sender-case":
+        common["sender_id"] = "A"
     elif case == "metadata-only":
         common.pop("sender_id")
         common.update(vault_id="vault-a", metadata={"sender_id": "b"})
@@ -4340,7 +4355,7 @@ def test_later_conflicting_client_command_cannot_retarget_session(monkeypatch):
 
 
 @pytest.mark.parametrize("field", ["client_id", "project_id", "workspace_id", "bdh_scope_id",
-                                   "platform", "sender_id", "chat_id", "thread_id"])
+                                   "platform", "sender_id", "chat_id", "thread_id", "parent_session_id"])
 def test_client_command_rejects_shadowed_scope(monkeypatch, field):
     _set_scope_map(monkeypatch, {"client:a": "vault-a", "project:a": "vault-a",
                                  "workspace:a": "vault-a", "scope:a": "vault-a"})
@@ -4354,6 +4369,17 @@ def test_client_command_rejects_shadowed_scope(monkeypatch, field):
     assert requests == []
     assert bridge._turn_states[sid]["scope_error"]
     assert sid not in bridge._session_scope_bindings
+
+
+@pytest.mark.parametrize("field", ["vault_id", "bdh_vault_id", "project_id", "sender_id"])
+def test_client_command_rejects_nontext_map_fields(monkeypatch, field):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    bridge._on_pre_llm_call(session_id="malformed-field", metadata={field: 2},
+                            user_message="client:a Explain the queue implementation?")
+    assert requests == []
+    assert bridge._turn_states["malformed-field"]["scope_error"]
 
 
 def test_client_command_checks_metadata_identity_even_without_top_level_sender(monkeypatch):

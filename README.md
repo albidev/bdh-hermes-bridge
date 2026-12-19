@@ -213,7 +213,9 @@ registry error (even alongside a vault list) prevents the query. Registry IDs
 must match literally. On later turns, conflicting hook fields still block the
 request, even when the selector is omitted. Bound follow-ups recheck the
 static mapping without consulting the pluggable resolver. A changed or
-missing mapping blocks the turn.
+missing mapping blocks the turn. Supply map fields as strings. Stable IDs
+such as `parent_session_id` and `sender_id` must match the binding exactly
+when supplied, whether in hook fields or metadata.
 
 Bindings are in memory. After a restart, repeat the selector before continuing.
 If the supplied user history contains a command but the binding is gone, the
