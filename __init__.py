@@ -956,6 +956,7 @@ _VAULT_RESOLVER_FIELDS = (
     "thread_id",
 )
 _VAULT_RESOLVER_METADATA_FIELDS = frozenset(field for field, _prefix in _SCOPE_ID_FIELDS)
+_VAULT_RESOLVER_IDENTITY_FIELDS = frozenset(("platform", "sender_id", "chat_id", "thread_id"))
 
 
 def _profile_scoped_vault_resolver_spec():
@@ -978,18 +979,17 @@ def _vault_resolver_input(kwargs):
     metadata = kwargs.get("metadata")
     context = {}
     for field in _VAULT_RESOLVER_FIELDS:
-        value = kwargs.get(field)
-        if (
-            value is None
-            and field in _VAULT_RESOLVER_METADATA_FIELDS
-            and isinstance(metadata, dict)
-        ):
-            value = metadata.get(field)
-        if isinstance(value, str):
-            value = value.strip()
-            if not value:
+        if field in _VAULT_RESOLVER_METADATA_FIELDS:
+            value = _hook_value(kwargs, field)
+        elif field in _VAULT_RESOLVER_IDENTITY_FIELDS:
+            value = _scope_text(kwargs.get(field))
+        else:
+            value = kwargs.get(field)
+            if isinstance(value, str):
+                value = value.strip() or None
+            elif not isinstance(value, (bool, int)):
                 continue
-        elif not isinstance(value, (bool, int, float)):
+        if value is None:
             continue
         context[field] = value
     context["operation"] = "scope"
@@ -1083,7 +1083,7 @@ def _resolve_scope_with_resolver(kwargs, fallback_error=None):
         }
     if resolution.get("abstained"):
         if fallback_error is not None:
-            return fallback_error
+            return {**fallback_error, "resolver_abstained": True}
         fallback = {
             "vault_id": _resolve_vault_id(),
             "scope_key": None,
@@ -1115,10 +1115,7 @@ def _resolve_hook_scope(kwargs):
     scope_map = _load_scope_map()
 
     if explicit:
-        if (
-            _scope_map_has_invalid_match(scope_map, explicit, allow_unprefixed=True)
-            or _scope_map_has_invalid_match(scope_map, identity)
-        ):
+        if _scope_map_has_invalid_match(scope_map, explicit, allow_unprefixed=True):
             invalid_map_error = _scope_map_entry_failure()
             if invalid_map_error is not None:
                 return invalid_map_error
@@ -1144,6 +1141,10 @@ def _resolve_hook_scope(kwargs):
                     "scoped": True,
                     "error": "explicit client/project scope is partially mapped or conflicts with a mapped identity",
                 }
+            if _scope_map_has_invalid_match(scope_map, identity):
+                invalid_map_error = _scope_map_entry_failure()
+                if invalid_map_error is not None:
+                    return invalid_map_error
             error = {
                 "vault_id": None,
                 "scope_key": None,
@@ -1188,11 +1189,12 @@ def _resolve_hook_scope(kwargs):
             }
         return {"vault_id": _resolve_vault_id(), "scope_key": None, "scoped": False, "error": None}
 
+    if _scope_map_has_invalid_match(scope_map, identity):
+        invalid_map_error = _scope_map_entry_failure()
+        if invalid_map_error is not None:
+            return invalid_map_error
+
     if scope_map:
-        if _scope_map_has_invalid_match(scope_map, identity):
-            invalid_map_error = _scope_map_entry_failure()
-            if invalid_map_error is not None:
-                return invalid_map_error
         matches = _scope_map_match(scope_map, identity)
         vaults = {vault for vault, _ in matches}
         if len(vaults) > 1:
@@ -1220,7 +1222,7 @@ def _resolve_hook_scope(kwargs):
 def _bind_session_scope(kwargs, resolution):
     """Bind a resolved scoped vault and reject later cross-vault switches."""
     session_id = kwargs.get("session_id")
-    if not session_id or resolution.get("error"):
+    if not session_id:
         return resolution
     session_id = str(session_id)
     with _bdh_state_lock:
@@ -1228,8 +1230,6 @@ def _bind_session_scope(kwargs, resolution):
         if existing:
             if (
                 resolution.get("resolver_abstained")
-                and not resolution.get("scoped")
-                and resolution.get("scope_key") is None
             ):
                 return {
                     **resolution,
@@ -1238,6 +1238,8 @@ def _bind_session_scope(kwargs, resolution):
                     "scoped": True,
                     "error": None,
                 }
+            if resolution.get("error"):
+                return resolution
             if resolution.get("vault_id") not in (None, existing["vault_id"]):
                 return {
                     **resolution,
@@ -1252,6 +1254,8 @@ def _bind_session_scope(kwargs, resolution):
                 "scoped": True,
                 "error": None,
             }
+        if resolution.get("error"):
+            return resolution
         if resolution.get("scoped"):
             _session_scope_bindings[session_id] = {
                 "vault_id": resolution.get("vault_id"),

@@ -3309,6 +3309,42 @@ def test_resolver_abstention_reuses_bound_vault_before_profile_default(monkeypat
     assert [request["vault_id"] for request in requests] == ["client-a", "client-a"]
 
 
+@pytest.mark.parametrize(
+    "second_scope",
+    [{"bdh_scope_required": True}, {"project_id": "unmapped-project"}],
+)
+def test_resolver_abstention_reuses_binding_before_scope_error(monkeypatch, second_scope):
+    _set_scope_map(monkeypatch, {})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    resolver_calls = []
+    requests = []
+
+    def resolve(_context):
+        resolver_calls.append(None)
+        return {"vault_id": "client-a"} if len(resolver_calls) == 1 else None
+
+    _set_vault_resolver(monkeypatch, resolve)
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: requests.append(kwargs) or {"response": ""},
+    )
+    message = "Explain the architecture choices for this project in detail."
+
+    bridge._on_pre_llm_call(
+        session_id="resolver-bound-scope-error", turn_id=1, user_message=message
+    )
+    bridge._on_pre_llm_call(
+        session_id="resolver-bound-scope-error",
+        turn_id=2,
+        user_message=message,
+        **second_scope,
+    )
+
+    assert len(resolver_calls) == 2
+    assert [request["vault_id"] for request in requests] == ["client-a", "client-a"]
+
+
 def test_explicit_vault_and_unique_scope_map_precede_resolver(monkeypatch):
     _set_scope_map(monkeypatch, {"project:mapped": "map-vault"})
     resolver_calls = []
@@ -3407,6 +3443,29 @@ def test_resolver_can_resolve_a_required_scope_without_scope_fields(monkeypatch)
 
     assert resolution["vault_id"] == "dynamic-vault"
     assert resolution["scoped"] is True
+
+
+@pytest.mark.parametrize(
+    ("hook_kwargs", "expected_project"),
+    [
+        ({"project_id": "", "metadata": {"project_id": "from-metadata"}}, "from-metadata"),
+        ({"project_id": 42}, None),
+    ],
+)
+def test_resolver_context_uses_builtin_scope_normalization(
+    monkeypatch, hook_kwargs, expected_project
+):
+    _set_scope_map(monkeypatch, {})
+    received = []
+    _set_vault_resolver(
+        monkeypatch,
+        lambda context: received.append(context) or {"vault_id": "dynamic-vault"},
+    )
+
+    resolution = bridge._resolve_hook_scope(hook_kwargs)
+
+    assert resolution["vault_id"] == "dynamic-vault"
+    assert received[0].get("project_id") == expected_project
 
 
 def test_resolver_abstention_preserves_unmapped_scope_failure(monkeypatch):
