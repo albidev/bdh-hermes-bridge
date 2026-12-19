@@ -804,9 +804,9 @@ _SCOPE_ID_FIELDS = (
 )
 _SCOPE_REQUIRED_FIELDS = ("bdh_scope_required", "scope_required", "client_scoped")
 _SCOPE_MAP_UNSET = object()
-_CLIENT_SELECTOR_PREFIX_RE = re.compile(r"^client:", re.IGNORECASE)
+_CLIENT_SELECTOR_PREFIX_RE = re.compile(r"^client:")
 _CLIENT_SELECTOR_RE = re.compile(
-    r"^client:([A-Za-z0-9][A-Za-z0-9._-]*)(?=\s|$)", re.IGNORECASE
+    r"^client:([A-Za-z0-9][A-Za-z0-9._-]*)(?=\s|$)"
 )
 
 
@@ -2549,7 +2549,7 @@ def _on_pre_llm_call(**kwargs):
         if _QUERY_REWRITE_ENABLED:
             # Extract context from conversation_history
             context_text = _extract_context(
-                kwargs.get("conversation_history"), exclude_message=original_msg
+                kwargs.get("conversation_history"), exclude_message=msg
             )
 
             # Call the rewrite LLM (classify + rewrite in one shot)

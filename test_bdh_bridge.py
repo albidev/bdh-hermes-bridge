@@ -4000,6 +4000,40 @@ def test_rewrite_context_strips_selector_from_prior_user_turns():
     assert "It synchronizes orders." in context
 
 
+def test_current_command_turn_is_excluded_after_selector_stripping(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    _set_registry_request(monkeypatch, ["vault-a"], [])
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    captured = []
+
+    def fake_rewrite(user_message, context_text):
+        captured.append(context_text)
+        return {
+            "should_retrieve": True,
+            "store_candidate": True,
+            "query": user_message,
+            "search_query": "",
+            "sub_queries": [],
+        }
+
+    monkeypatch.setattr(bridge, "_rewrite_query", fake_rewrite)
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: {"response": ""},
+    )
+    command = "client:client-a Explain the Storeden flow."
+
+    bridge._on_pre_llm_call(
+        session_id="command-rewrite-context",
+        turn_id=1,
+        user_message=command,
+        conversation_history=[{"role": "user", "content": command}],
+    )
+
+    assert captured == [""]
+
+
 def test_unknown_client_command_fails_before_any_bdh_request(monkeypatch, caplog):
     _set_scope_map(monkeypatch, {})
     resolver_calls = []
@@ -4068,6 +4102,24 @@ def test_freeform_client_mention_does_not_activate_command_selector(monkeypatch)
     bridge._on_pre_llm_call(
         session_id="freeform-client-mention",
         user_message="Can you explain how Example Client handles project architecture?",
+    )
+
+    assert [endpoint for endpoint, _, _ in requests] == ["/api/query"]
+    assert requests[0][1]["vault_id"] == "core"
+
+
+def test_case_variant_client_label_is_not_a_command_selector(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    import vault_router
+
+    monkeypatch.setattr(vault_router, "suggest_vault", lambda _query: None)
+    requests = []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+
+    bridge._on_pre_llm_call(
+        session_id="case-variant-client-label",
+        user_message="Client: client-a should be discussed as ordinary prose?",
     )
 
     assert [endpoint for endpoint, _, _ in requests] == ["/api/query"]
