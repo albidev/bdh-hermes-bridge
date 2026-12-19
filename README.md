@@ -145,8 +145,9 @@ omits `vault_id` and BDH applies its configured default.
 
 ## Deterministic client/project vault scope
 
-Automatic retrieval resolves the BDH vault without inspecting or guessing from
-the natural-language message. Resolution order is:
+Automatic retrieval does not infer an authoritative client scope from arbitrary
+prose. An explicit leading command selector is handled by the dedicated
+command-scope path below; otherwise deterministic resolution follows this order:
 
 1. direct `vault_id` or `bdh_vault_id` supplied by the caller;
 2. explicit structured `bdh_scope_id`, `project_id`, `client_id`, or
@@ -188,6 +189,31 @@ be rejected. Partial or conflicting mapped scopes fail closed and are never
 overridden by the resolver. A malformed matching map entry also blocks
 resolver fallback. If a scope map cannot be loaded, a configured resolver is
 not consulted to bypass that map error.
+
+### Explicit client command selector
+
+Prefix a request with the documented selector `client:<id>`:
+
+```text
+client:client-a What does the Storeden integration do?
+```
+
+The selector is recognized only at the beginning of the message (after
+whitespace), with an ID consisting of letters/digits plus `.`, `_`, or `-`.
+Repeated leading selectors are accepted only when they name the same client;
+malformed, empty, conflicting, or unmapped selectors fail closed. The selector
+uses the existing scope map (`client:client-a` → a BDH vault ID), not the
+pluggable resolver, and the mapped ID is checked against the live `GET
+/api/vaults` registry before any automatic `/api/query`. An unknown selector
+causes no BDH request; an unregistered mapped ID or unavailable registry
+causes no query request.
+
+Hermes receives the user's original chat message unchanged. The prefix is
+removed from the bridge's retrieval query, per-turn write state, and
+session-synthesis buffer; it is not added as system-prompt routing metadata. A
+free-form mention does not activate this command selector. The separate
+optional semantic retrieval overlay remains retrieval-only and unchanged; it
+does not authorize writes.
 
 ### Optional vault resolver
 

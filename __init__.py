@@ -803,6 +803,11 @@ _SCOPE_ID_FIELDS = (
     ("workspace_id", "workspace"),
 )
 _SCOPE_REQUIRED_FIELDS = ("bdh_scope_required", "scope_required", "client_scoped")
+_SCOPE_MAP_UNSET = object()
+_CLIENT_SELECTOR_PREFIX_RE = re.compile(r"^client:", re.IGNORECASE)
+_CLIENT_SELECTOR_RE = re.compile(
+    r"^client:([A-Za-z0-9][A-Za-z0-9._-]*)(?=\s|$)", re.IGNORECASE
+)
 
 
 def _scope_text(value):
@@ -927,6 +932,29 @@ def _scope_map_match(scope_map, candidates, allow_unprefixed=False):
                 matches.append((vault_id, candidate))
                 break
     return matches
+
+
+def _parse_client_command(message):
+    """Extract only explicit leading ``client:<id>`` selectors."""
+    if not isinstance(message, str):
+        return False, None, message, None
+    remaining = message.lstrip()
+    if not _CLIENT_SELECTOR_PREFIX_RE.match(remaining):
+        return False, None, message, None
+
+    selectors = []
+    while _CLIENT_SELECTOR_PREFIX_RE.match(remaining):
+        match = _CLIENT_SELECTOR_RE.match(remaining)
+        if match is None:
+            return True, None, "", "malformed explicit client selector"
+        selectors.append(match.group(1))
+        remaining = remaining[match.end():].lstrip()
+
+    if len({selector.casefold() for selector in selectors}) > 1:
+        return True, None, remaining, "conflicting explicit client selectors"
+    if not remaining:
+        return True, None, "", "client selector requires a request"
+    return True, selectors[0], remaining, None
 
 
 def _scope_map_has_invalid_match(scope_map, candidates, allow_unprefixed=False):
@@ -1109,6 +1137,8 @@ def _scope_map_entry_failure():
 
 def _resolve_scope_with_resolver(kwargs, fallback_error=None):
     """Use a resolver decision or continue with the existing built-in outcome."""
+    if kwargs.get("_bdh_command_scope") and fallback_error is not None:
+        return fallback_error
     resolution = _consult_vault_resolver(kwargs)
     if resolution is None:
         if fallback_error is not None:
@@ -1136,7 +1166,7 @@ def _resolve_scope_with_resolver(kwargs, fallback_error=None):
     return resolution
 
 
-def _resolve_hook_scope(kwargs):
+def _resolve_hook_scope(kwargs, *, scope_map_override=_SCOPE_MAP_UNSET):
     """Resolve hook scope with explicit, deterministic, fail-closed semantics."""
     # A directly supplied vault remains the highest-precedence compatibility
     # contract used by explicit callers and existing single-vault integrations.
@@ -1153,7 +1183,11 @@ def _resolve_hook_scope(kwargs):
 
     explicit, identity = _scope_candidates(kwargs)
     scope_required = _hook_flag(kwargs, _SCOPE_REQUIRED_FIELDS)
-    scope_map = _load_scope_map()
+    scope_map = (
+        _load_scope_map()
+        if scope_map_override is _SCOPE_MAP_UNSET
+        else scope_map_override
+    )
 
     if explicit:
         if _scope_map_has_invalid_match(scope_map, explicit, allow_unprefixed=True):
@@ -1264,6 +1298,124 @@ def _resolve_hook_scope(kwargs):
     return _resolve_scope_with_resolver(kwargs)
 
 
+def _client_command_error(reason):
+    logger.warning("[bdh-bridge] client command scope rejected: %s", reason)
+    return {
+        "vault_id": None,
+        "scope_key": "client_command",
+        "scoped": True,
+        "error": reason,
+    }
+
+
+def _explicit_hook_vault_values(kwargs):
+    values = []
+    for key in ("vault_id", "bdh_vault_id"):
+        value = _scope_text(kwargs.get(key))
+        if value:
+            values.append(value)
+    metadata = kwargs.get("metadata")
+    if isinstance(metadata, dict):
+        for key in ("vault_id", "bdh_vault_id"):
+            value = _scope_text(metadata.get(key))
+            if value:
+                values.append(value)
+    return values
+
+
+def _resolve_client_command_scope(kwargs, client_id):
+    """Resolve a client command through the static map and live vault registry only."""
+    scope_kwargs = dict(kwargs)
+    scope_kwargs["client_id"] = client_id
+    scope_kwargs["_bdh_command_scope"] = True
+
+    scope_map = _load_scope_map()
+    if scope_map is None:
+        return scope_kwargs, _client_command_error("client scope map is invalid")
+
+    client_candidate = f"client:{client_id}"
+    if _scope_map_has_invalid_match(
+        scope_map, [client_candidate], allow_unprefixed=True
+    ):
+        return scope_kwargs, _client_command_error("client selector mapping is invalid")
+    matches = _scope_map_match(
+        scope_map, [client_candidate], allow_unprefixed=True
+    )
+    if len(matches) != 1:
+        return scope_kwargs, _client_command_error("client selector is unknown or unmapped")
+    mapped_vault_id = matches[0][0]
+
+    hook_client_id = _hook_value(kwargs, "client_id")
+    if hook_client_id and hook_client_id.casefold() != client_id.casefold():
+        return scope_kwargs, _client_command_error(
+            "client command conflicts with the structured client scope"
+        )
+    if any(value != mapped_vault_id for value in _explicit_hook_vault_values(kwargs)):
+        return scope_kwargs, _client_command_error(
+            "client command conflicts with the explicit vault"
+        )
+
+    # The command selector must not be bypassed by a direct-vault short circuit;
+    # compare direct fields above, then validate all structured scope fields.
+    scope_kwargs.pop("vault_id", None)
+    scope_kwargs.pop("bdh_vault_id", None)
+    metadata = scope_kwargs.get("metadata")
+    if isinstance(metadata, dict):
+        metadata = dict(metadata)
+        metadata.pop("vault_id", None)
+        metadata.pop("bdh_vault_id", None)
+        scope_kwargs["metadata"] = metadata
+
+    resolution = _resolve_hook_scope(scope_kwargs, scope_map_override=scope_map)
+    if resolution.get("error") or resolution.get("vault_id") != mapped_vault_id:
+        return scope_kwargs, resolution if resolution.get("error") else _client_command_error(
+            "client command conflicts with another mapped scope"
+        )
+
+    _, identities = _scope_candidates(scope_kwargs)
+    identity_matches = _scope_map_match(scope_map, identities)
+    identity_vaults = {vault_id for vault_id, _ in identity_matches}
+    if (
+        _scope_map_has_invalid_match(scope_map, identities)
+        or len(identity_vaults) > 1
+        or (identity_vaults and identity_vaults != {mapped_vault_id})
+    ):
+        return scope_kwargs, _client_command_error(
+            "client command conflicts with the mapped platform identity"
+        )
+
+    registry_ids = _bdh_vault_registry_ids()
+    if registry_ids is None:
+        return scope_kwargs, _client_command_error("BDH vault registry is unavailable or invalid")
+    if mapped_vault_id not in registry_ids:
+        return scope_kwargs, _client_command_error("mapped vault is not registered in BDH")
+    return scope_kwargs, {**resolution, "command_scope": True}
+
+
+def _bdh_vault_registry_ids():
+    """Return the live configured vault IDs, or ``None`` if the registry is unusable."""
+    try:
+        result = _bdh_request("/api/vaults", timeout=2, retries=1)
+    except Exception as exc:
+        logger.warning(
+            "[bdh-bridge] client selector registry check failed: %s",
+            type(exc).__name__,
+        )
+        return None
+    vaults = result.get("vaults") if isinstance(result, dict) else None
+    if not isinstance(vaults, list):
+        logger.warning("[bdh-bridge] client selector registry response is invalid")
+        return None
+    ids = set()
+    for entry in vaults:
+        vault_id = _scope_text(entry.get("id")) if isinstance(entry, dict) else None
+        if vault_id is None or vault_id in ids:
+            logger.warning("[bdh-bridge] client selector registry response is invalid")
+            return None
+        ids.add(vault_id)
+    return ids
+
+
 def _bind_session_scope(kwargs, resolution):
     """Bind a resolved scoped vault and reject later cross-vault switches."""
     session_id = kwargs.get("session_id")
@@ -1273,13 +1425,21 @@ def _bind_session_scope(kwargs, resolution):
     with _bdh_state_lock:
         existing = _session_scope_bindings.get(session_id)
         if existing:
-            if (
-                resolution.get("resolver_abstained")
-            ):
+            unscoped_fallback = (
+                not resolution.get("error")
+                and not resolution.get("scoped")
+                and resolution.get("scope_key") is None
+            )
+            if resolution.get("resolver_abstained") or unscoped_fallback:
                 explicit, identity = _scope_candidates(kwargs)
                 if existing.get("resolver_binding") is not None:
+                    current_binding = resolution.get("resolver_binding")
+                    if current_binding is None:
+                        current_binding = _vault_resolver_binding_context(
+                            _vault_resolver_input(kwargs)
+                        )
                     matches = _resolver_binding_matches(
-                        existing, resolution.get("resolver_binding")
+                        existing, current_binding
                     )
                 elif explicit or identity:
                     matches = existing.get("scope_key") in explicit + identity
@@ -1370,13 +1530,16 @@ def _cleanup_turn_states_locked(now):
             _turn_states.pop(key, None)
 
 
-def _remember_turn_state(kwargs, user_message):
+def _remember_turn_state(kwargs, user_message, *, scope_resolution=None):
     """Store per-turn write state before pre-hook gating can return early."""
     key = _turn_state_key(kwargs)
     if key is None:
         return None
     now = time.time()
-    resolution = _bind_session_scope(kwargs, _resolve_hook_scope(kwargs))
+    resolution = _bind_session_scope(
+        kwargs,
+        scope_resolution if scope_resolution is not None else _resolve_hook_scope(kwargs),
+    )
     with _bdh_state_lock:
         _cleanup_turn_states_locked(now)
         _turn_states.pop(key, None)
@@ -2294,22 +2457,42 @@ def _on_pre_llm_call(**kwargs):
             with _bdh_state_lock:
                 _bdh_used_sessions.discard(str(key))
 
-        msg = kwargs.get("user_message", "")
-        if not isinstance(msg, str) or not msg.strip():
+        original_msg = kwargs.get("user_message", "")
+        if not isinstance(original_msg, str) or not original_msg.strip():
             return None
-        turn_state = _remember_turn_state(kwargs, msg)
+        command_present, command_client_id, msg, command_error = _parse_client_command(
+            original_msg
+        )
+        command_scope_resolution = None
+        state_kwargs = kwargs
+        if command_present:
+            state_kwargs = dict(kwargs)
+            state_kwargs["_bdh_command_scope"] = True
+            if command_error:
+                command_scope_resolution = _client_command_error(command_error)
+            else:
+                state_kwargs, command_scope_resolution = _resolve_client_command_scope(
+                    kwargs, command_client_id
+                )
+            turn_state = _remember_turn_state(
+                state_kwargs, msg, scope_resolution=command_scope_resolution
+            )
+        else:
+            msg = original_msg
+            turn_state = _remember_turn_state(kwargs, msg)
         if _is_bare_implementation_plan(msg):
             _update_turn_state(kwargs, "", False, False)
             logger.info("[bdh-bridge] query guard: automatic bare plan message skipped")
             return None
-        turn_scope = (
-            {
+        if turn_state is not None:
+            turn_scope = {
                 "vault_id": turn_state.get("vault_id"),
                 "scope_error": turn_state.get("scope_error"),
             }
-            if turn_state is not None
-            else _resolve_hook_scope(kwargs)
-        )
+        elif command_scope_resolution is not None:
+            turn_scope = command_scope_resolution
+        else:
+            turn_scope = _resolve_hook_scope(kwargs)
         if turn_scope.get("error") or turn_scope.get("scope_error"):
             logger.warning(
                 "[bdh-bridge] automatic retrieval skipped — client/project scope unresolved"
@@ -2362,7 +2545,7 @@ def _on_pre_llm_call(**kwargs):
         if _QUERY_REWRITE_ENABLED:
             # Extract context from conversation_history
             context_text = _extract_context(
-                kwargs.get("conversation_history"), exclude_message=msg
+                kwargs.get("conversation_history"), exclude_message=original_msg
             )
 
             # Call the rewrite LLM (classify + rewrite in one shot)
