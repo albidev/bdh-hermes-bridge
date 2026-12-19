@@ -137,7 +137,7 @@ The semantic overlay in `vault_router.py` is **retrieval-only**. It can select a
 
 ## Durable delivery and profile scope
 
-The bridge records `write_scope` with each turn. `scoped` requires a concrete vault from hook resolution, session binding or the standalone watcher's policy. Only `single_vault` (no map or resolver at capture) permits fallback to the profile or Harness default. A process-wide scope map also vetoes single-vault flushes. The idle worker never borrows its current profile's resolver to authorize an epoch.
+The bridge records `write_scope` with each turn. `scoped` requires a concrete vault from hook resolution, session binding or the standalone watcher's policy. Only `single_vault` (no map or resolver at capture) permits fallback to the profile or Harness default. A process-wide scope map vetoes fallback at flush, as does a newly configured resolver in a single-profile process. A multiplexed or routed worker cannot borrow another profile's resolver: it accepts fallback only for turns captured in the same bridge runtime. After restart it retains these fallback turns for reconciliation.
 
 **Upgrade:** a non-routed single-profile deployment without a scope map or resolver continues to accept older turns with a named vault or `resolved_default: true`, including sessions continued after upgrade. In scoped or multiplexed deployments these older records cannot distinguish a real binding from fallback after resolver abstention. Reconcile such buffers before upgrading: the bridge retains ambiguous epochs without sending them. Do not assign scope from transcript text.
 

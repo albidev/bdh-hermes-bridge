@@ -210,6 +210,7 @@ _BDH_PER_TURN_MAX_INFLIGHT = _bounded_int(
     os.environ.get("BDH_PER_TURN_MAX_INFLIGHT", "4"), 4, minimum=1, maximum=32
 )
 _turn_states = {}
+_SYNTH_RUNTIME_ID = uuid.uuid4().hex
 _session_buffers = {}  # session_id -> list of {"user": ..., "assistant": ...}
 _unsaved_turns = {}  # bounded per-session tail awaiting a successful local append
 _flushed_sessions = set()  # session_ids already flushed — never double-flush
@@ -1756,6 +1757,8 @@ def _remember_session_turn(session_id, user_message, assistant_text,
             "write_scope": write_scope,
             "context_only": bool(context_only),
         }
+        if write_scope == "single_vault":
+            entry["scope_runtime"] = _SYNTH_RUNTIME_ID
         pending = _unsaved_turns.setdefault(session_id, [])
         pending.append(entry)
         del pending[:-200]
@@ -1807,22 +1810,37 @@ def _refresh_epoch_locked(session_id, store):
     logger.warning("[bdh-bridge] durable session changed — synthesis deferred")
 
 
-def _legacy_single_profile():
-    """Only a non-routed process can establish the old buffer's policy."""
+def _synthesis_scope_allowed(turns, vault_id):
+    """Check a uniform vault epoch before claiming or dispatching it."""
+    valid_id = _scope_text(vault_id) is not None
+    fallback = [t for t in turns if t.get("write_scope") != "scoped"]
+    if not fallback:
+        return valid_id
+    if _scope_map_configured() or (not valid_id and (vault_id is not None or len(fallback) != len(turns))):
+        return False
     try:
         from agent import secret_scope
     except ImportError:
         secret_scope = None
     try:
         if secret_scope is not None:
-            if secret_scope.is_multiplex_active():
-                return False
             routed = getattr(secret_scope, "serves_routed_profile", None)
-            if routed is not None and routed():
-                return False
-        return _profile_scoped_vault_resolver_spec() is None
+            if secret_scope.is_multiplex_active() or (routed is not None and routed()):
+                # The worker may serve another profile. Only trust decisions
+                # made in this runtime, never the worker's resolver settings.
+                return all(t.get("write_scope") == "single_vault"
+                           and t.get("scope_runtime") == _SYNTH_RUNTIME_ID for t in fallback)
+        if _profile_scoped_vault_resolver_spec() is not None:
+            return False
     except Exception:
         return False
+    # Non-routed single-profile upgrade: legacy records are safe only if
+    # they already named a vault or explicitly chose the Harness default.
+    return all(
+        t.get("write_scope") == "single_vault"
+        or ("write_scope" not in t and (valid_id or t.get("resolved_default") is True))
+        for t in fallback
+    )
 
 
 def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None,
@@ -1875,21 +1893,7 @@ def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None
                 _session_finalize_requested.discard(session_id)
             return
         synthesis_vault_id = next(iter(scopes))
-        # A legacy resolved_default flag or named vault alone cannot distinguish
-        # a legitimate destination from fallback after resolver abstention.
-        # Honor that older format only for non-routed single-profile upgrades.
-        valid_id = _scope_text(synthesis_vault_id) is not None
-        allow_default = not _scope_map_configured() and (valid_id or synthesis_vault_id is None)
-        legacy = (
-            allow_default and any("write_scope" not in t for t in buf)
-            and _legacy_single_profile()
-        )
-        if not all(
-            (turn.get("write_scope") == "scoped" and valid_id)
-            or (turn.get("write_scope") == "single_vault" and allow_default)
-            or (legacy and "write_scope" not in turn and (valid_id or turn.get("resolved_default") is True))
-            for turn in buf
-        ):
+        if not _synthesis_scope_allowed(buf, synthesis_vault_id):
             logger.warning("[bdh-bridge] missing vault scope — synthesis skipped; session retained")
             return
 

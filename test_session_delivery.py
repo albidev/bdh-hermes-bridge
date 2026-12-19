@@ -42,6 +42,9 @@ def test_idle_after_profile_scope_exit_keeps_resolved_server_default(store, monk
         raise RuntimeError("no active profile")
     sent = []
     monkeypatch.setattr(bridge, "_profile_scoped_vault_id", no_scope)
+    # The lifecycle caller serves a different profile in the same process.
+    from agent import secret_scope
+    monkeypatch.setattr(secret_scope, "is_multiplex_active", lambda: True)
     monkeypatch.setattr(bridge, "_profile_scoped_vault_resolver_spec", lambda: "other:resolve")
     bridge._session_buffers.clear()
     bridge._session_buffers.update(store.all_sessions())
@@ -49,6 +52,34 @@ def test_idle_after_profile_scope_exit_keeps_resolved_server_default(store, monk
     bridge._flush_session_synthesis("s", final=False, wait=True)
     assert len(sent) == 1 and "vault_id" not in sent[0]
     assert sent[0]["source"] == "session_synthesis"
+
+
+@pytest.mark.parametrize("vault_id", [None, "core"])
+@pytest.mark.parametrize("mode", ["resolver", "map", "multiplex-restart", "unchanged"])
+def test_scoped_synthesis_recheck_restored_single_vault(store, monkeypatch, caplog, vault_id, mode):
+    monkeypatch.setattr(bridge, "_profile_scoped_vault_id", lambda: vault_id)
+    bridge._remember_turn_state({"session_id": "s"}, "first")
+    bridge._update_turn_state({"session_id": "s"}, "", False, False)
+    bridge._on_post_api_request(session_id="s", finish_reason="stop",
+                                assistant_message=SimpleNamespace(content="answer"))
+    if mode == "map":
+        monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_JSON", "{}")
+    elif mode == "resolver":
+        monkeypatch.setenv("BDH_VAULT_RESOLVER", "example:resolve")
+    elif mode == "multiplex-restart":
+        from agent import secret_scope
+        monkeypatch.setattr(secret_scope, "is_multiplex_active", lambda: True)
+        monkeypatch.setattr(bridge, "_SYNTH_RUNTIME_ID", "new-runtime")
+    bridge._session_buffers.clear()
+    bridge._session_buffers.update(store.all_sessions())
+    sent = []
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda **kw: sent.append(kw["vault_id"]))
+    bridge._flush_session_synthesis("s", final=False)
+    if mode == "unchanged":
+        assert sent == [vault_id]
+    else:
+        assert not sent and not _pending(store) and store.snapshot("s")
+        assert "missing vault scope" in caplog.text
 
 
 @pytest.mark.parametrize("vault_id", [None, "core"])
