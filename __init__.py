@@ -1312,7 +1312,7 @@ def _command_fields_conflict(kwargs, client_id, vault_id):
     return any(value != vault_id for value in _explicit_hook_vault_values(kwargs))
 
 
-def _resolve_client_command_scope(kwargs, client_id):
+def _resolve_client_command_scope(kwargs, client_id, *, binding=None):
     """Resolve a client command through the static map and live vault registry only."""
     scope_kwargs = dict(kwargs)
     scope_kwargs["client_id"] = client_id
@@ -1369,6 +1369,13 @@ def _resolve_client_command_scope(kwargs, client_id):
         return scope_kwargs, _client_command_error(
             "client command conflicts with the mapped platform identity"
         )
+
+    # A follow-up must still agree with the static map. Only a fresh command
+    # needs a registry lookup; _bind_session_scope rechecks binding identity.
+    if binding is not None:
+        if mapped_vault_id != binding["vault_id"]:
+            return scope_kwargs, _client_command_error("bound client mapping changed")
+        return scope_kwargs, {**resolution, "command_client_id": client_id}
 
     registry_ids = _bdh_vault_registry_ids()
     if registry_ids is None:
@@ -2290,26 +2297,14 @@ def _extract_context(conversation_history, n=_CONTEXT_MESSAGES_N,
     tail = conversational[-n:]
     for index, msg in enumerate(tail):
         role = msg.get("role")
-        content = msg.get("content", "")
-        # Text blocks can split at whitespace or in the middle of a word.
-        compact = None
-        if isinstance(content, list):
-            parts = [
-                block.get("text", "") if isinstance(block, dict) else str(block)
-                for block in content
-            ]
-            compact = "".join(parts)
-            content = " ".join(parts)
-        elif not isinstance(content, str):
-            content = str(content)
+        parts = client_command.text_parts(msg.get("content", ""))
         if role == "user":
             # Compare before stripping: identical questions in earlier turns
             # (or echoed by the assistant) are still useful evidence.
-            if index == len(tail) - 1 and exclude_message and any(
-                text.split() == exclude_message.split() for text in (content, compact) if text
-            ):
+            if (index == len(tail) - 1 and exclude_message
+                    and client_command.matches_message(parts, exclude_message)):
                 continue
-        content = client_command.without_selector(content, compact, command_client_id)
+        content = client_command.without_selector(parts, command_client_id)
         if not content.strip():
             continue
         # Truncate long messages
@@ -2502,7 +2497,11 @@ def _on_pre_llm_call(**kwargs):
             with _bdh_state_lock:
                 binding = _session_scope_bindings.get(str(sid)) if sid else None
                 expected = binding if binding and binding.get("command_client_id") else None
-            if expected is None and isinstance(history, list) and any(
+            if expected is not None:
+                _, command_scope_resolution = _resolve_client_command_scope(
+                    kwargs, expected["command_client_id"], binding=expected
+                )
+            elif isinstance(history, list) and any(
                 isinstance(row, dict) and row.get("role") == "user"
                 and client_command.unsafe_for_session_replay(row.get("content")) for row in history
             ):
@@ -2703,22 +2702,11 @@ def _on_post_api_request(**kwargs):
 
         # Handle both string content and list-of-blocks content (Anthropic format)
         raw_content = getattr(assistant_msg, "content", "")
-        compact = None
-        if isinstance(raw_content, list):
-            # Extract text from content blocks
-            parts = [
-                block.get("text", "") if isinstance(block, dict) else str(block)
-                for block in raw_content
-            ]
-            text = " ".join(parts)
-            compact = "".join(parts)
-        elif isinstance(raw_content, str):
-            text = raw_content
-        else:
-            text = str(raw_content)
-
+        parts = client_command.text_parts(raw_content)
         if turn_state and turn_state.get("command_client_id"):
-            text = client_command.without_selector(text, compact, turn_state["command_client_id"])
+            text = client_command.without_selector(parts, turn_state["command_client_id"])
+        else:
+            text = " ".join(parts)
         if not text.strip():
             return
 

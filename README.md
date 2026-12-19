@@ -211,7 +211,9 @@ causes no BDH request. Conflicting scope or identity fields in the hook and
 its metadata are rejected. An unregistered ID, an unavailable registry, or a
 registry error (even alongside a vault list) prevents the query. Registry IDs
 must match literally. On later turns, conflicting hook fields still block the
-request, even when the selector is omitted.
+request, even when the selector is omitted. Bound follow-ups recheck the
+static mapping without consulting the pluggable resolver. A changed or
+missing mapping blocks the turn.
 
 Bindings are in memory. After a restart, repeat the selector before continuing.
 If the supplied user history contains a command but the binding is gone, the

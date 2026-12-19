@@ -236,6 +236,22 @@ def test_standalone_session_refuses_client_command_replay(tmp_path, monkeypatch,
     watcher._on_idle("s1")
 
 
+def test_standalone_session_allows_nonleading_client_command_example(tmp_path, monkeypatch):
+    db_path = tmp_path / "state.db"
+    _db(db_path, source="desktop", profile_name="default")
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"version": 2, "allow_default_core_sessions": True,
+                                  "allow_room_registry": False}), encoding="utf-8")
+    monkeypatch.setenv("BDH_SYNTHESIS_POLICY_FILE", str(policy))
+    watcher = TranscriptIdleWatcher(db_path=db_path, state_path=tmp_path / "idle.json")
+    content = "\x00json:" + json.dumps([{"text": "Please document this syntax: "},
+                                       {"text": "client:a is a literal example."}])
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE messages SET content = ? WHERE id = 1", (content,))
+    db.close()
+    assert watcher.rebuild_turns("s1")[0]["vault_id"] == "core"
+
+
 def test_watcher_rebuilds_conservative_pairs(tmp_path, monkeypatch):
     db_path = tmp_path / "state.db"; _db(db_path)
     monkeypatch.setenv("BDH_SYNTHESIS_POLICY_FILE", str(tmp_path / "absent.json"))

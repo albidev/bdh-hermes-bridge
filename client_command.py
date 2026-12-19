@@ -49,21 +49,70 @@ def unsafe_for_session_replay(content) -> bool:
     parts = []
     for block in blocks:
         text = block.get("text", "") if isinstance(block, dict) else block
-        if not isinstance(text, str) or has_client_prefix(text):
+        if not isinstance(text, str):
             return True
         parts.append(text)
+    # Block boundaries are not message boundaries. An example in later
+    # prose is not a command, but the prefix itself can span text blocks.
     return has_client_prefix("".join(parts))
 
 
-def without_selector(text, compact=None, client_id=None):
-    """Strip a leading command or echo for BDH, never for authorization.
+def text_parts(content):
+    if not isinstance(content, list):
+        return [str(content)]
+    return [block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content]
 
-    Prefer the normal space between blocks. Join fragments without a space
-    when they split the prefix or the known client ID itself.
-    """
-    present, parsed, body, error = parse_client_command(text)
-    if compact and has_client_prefix(compact) and (
-        not present or error or (client_id and parsed.casefold() != client_id.casefold())
-    ):
-        _, _, body, error = parse_client_command(compact)
+
+def matches_message(parts, original):
+    """A text block boundary can be a space or a cut inside a word."""
+    target = " ".join(original.split())
+    offset = 0
+    for part in parts:
+        fragment = " ".join(part.split())
+        if not fragment:
+            continue
+        if target.startswith(" ", offset):
+            offset += 1
+        if not target.startswith(fragment, offset):
+            return False
+        offset += len(fragment)
+    return offset == len(target)
+
+
+def without_selector(parts, client_id=None):
+    """Join only split leading selectors, preserving normal body separators."""
+    compact = "".join(parts)
+    if not has_client_prefix(compact):
+        return " ".join(parts)
+    # Omit block separators inside a known selector, not after its ID. If
+    # the ID is unknown, prefer the first boundary after at least one ID char.
+    prefix = "client:"
+    boundaries = set()
+    offset = 0
+    for part in parts:
+        offset += len(part)
+        boundaries.add(offset)
+    start = 0
+    while True:
+        while start < len(compact) and compact[start].isspace():
+            start += 1
+        if not compact.startswith(prefix, start):
+            break
+        first = start + len(prefix)
+        end = first + len(client_id or "")
+        if not client_id or compact[first:end].casefold() != client_id.casefold():
+            end = first + 1
+        while end < len(compact) and end not in boundaries and not compact[end].isspace():
+            end += 1
+        boundaries.difference_update(range(start + 1, end))
+        start = end
+    rendered = []
+    offset = 0
+    for part in parts:
+        if offset and offset in boundaries:
+            rendered.append(" ")
+        rendered.append(part)
+        offset += len(part)
+    _, _, body, error = parse_client_command("".join(rendered))
     return "" if error else body

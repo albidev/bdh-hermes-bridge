@@ -4008,6 +4008,8 @@ def test_rewrite_context_strips_selector_from_prior_user_turns(prior):
     "client:a Explain the queue?",
     [{"text": "client:a Explain "}, {"text": "the queue?"}],
     [{"text": "client:a Expl"}, {"text": "ain the queue?"}],
+    [{"text": "client:a"}, {"text": "Expl"}, {"text": "ain the queue?"}],
+    [{"text": "cli"}, {"text": "ent:a"}, {"text": "Explain"}, {"text": "the queue?"}],
 ])
 def test_rewrite_excludes_only_current_command_and_keeps_repeated_history(monkeypatch, current):
     _set_scope_map(monkeypatch, {"client:a": "vault-a"})
@@ -4130,6 +4132,9 @@ def test_freeform_client_mention_does_not_activate_command_selector(monkeypatch)
 
     bridge._on_pre_llm_call(
         session_id="freeform-client-mention",
+        conversation_history=[{"role": "user", "content": [
+            {"text": "Please document this syntax: "}, {"text": "client:a is a literal example."},
+        ]}],
         user_message="Can you explain how Example Client handles project architecture?",
     )
 
@@ -4157,6 +4162,8 @@ def test_case_variant_client_label_is_not_a_command_selector(monkeypatch):
 
 @pytest.mark.parametrize("answer", [
     "answer", "client:client-a answer", [{"text": "client:client-a"}, {"text": "answer"}],
+    [{"text": "cli"}, {"text": "ent:client-a"}, {"text": "answer"}],
+    [{"text": "client:cli"}, {"text": "ent-a"}, {"text": "answer"}],
 ])
 def test_client_command_scope_propagates_through_write_buffer_and_synthesis(monkeypatch, answer):
     _enable_synth(monkeypatch, min_turns=1)
@@ -4202,6 +4209,8 @@ def test_client_command_scope_propagates_through_write_buffer_and_synthesis(monk
 
 def test_client_command_session_reuses_scope_when_selector_is_omitted(monkeypatch):
     _set_scope_map(monkeypatch, {"client:client-a": "vault-a"})
+    resolver_calls = []
+    _set_vault_resolver(monkeypatch, lambda ctx: resolver_calls.append(ctx) or {"vault_id": "core"})
     monkeypatch.setenv("BDH_VAULT_ID", "core")
     requests = []
     _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
@@ -4228,11 +4237,18 @@ def test_client_command_session_reuses_scope_when_selector_is_omitted(monkeypatc
         user_message="Continue explaining the project architecture in detail?",
     )
 
+    assert resolver_calls == []
     assert [read["vault_id"] for read in reads] == ["vault-a", "vault-a"]
     assert [endpoint for endpoint, _, _ in requests] == ["/api/vaults"]
+    writes = []
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    bridge._on_post_api_request(**common, turn_id=2, finish_reason="stop",
+                                assistant_message=type("Message", (), {"content": "answer"})())
+    assert [write["vault_id"] for write in writes] == ["vault-a"]
 
 
 @pytest.mark.parametrize("case", ["restart", "restart-blocks", "reset-during-resolution",
+                                  "removed", "remapped",
                                   "sender", "vault", "client", "metadata-only"])
 def test_client_command_followup_refuses_untrusted_scope(monkeypatch, case):
     _set_scope_map(monkeypatch, {"client:a": "vault-a", "platform:chat|sender:b": "vault-b"})
@@ -4253,11 +4269,14 @@ def test_client_command_followup_refuses_untrusted_scope(monkeypatch, case):
     elif case == "reset-during-resolution":
         resolve = bridge._resolve_hook_scope
 
-        def reset_while_resolving(kwargs):
+        def reset_while_resolving(kwargs, **options):
             bridge._forget_session_scope(sid)
-            return resolve(kwargs)
+            return resolve(kwargs, **options)
 
         monkeypatch.setattr(bridge, "_resolve_hook_scope", reset_while_resolving)
+    elif case in ("removed", "remapped"):
+        mapping = {} if case == "removed" else {"client:a": "vault-b"}
+        monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_JSON", json.dumps(mapping))
     elif case == "metadata-only":
         common.pop("sender_id")
         common.update(vault_id="vault-a", metadata={"sender_id": "b"})
@@ -4275,10 +4294,20 @@ def test_client_command_followup_refuses_untrusted_scope(monkeypatch, case):
     assert sid not in bridge._session_buffers
 
 
-def test_client_command_rewrite_removes_echo_without_losing_block_text():
-    history = [{"role": role, "content": [{"text": "client:a"}, {"text": "Explain the queue?"}]}
+@pytest.mark.parametrize("blocks", [
+    ["client:a", "Explain the queue?"], ["cli", "ent:a", "Explain the queue?"],
+    ["client:", "a", "Explain the queue?"], ["cli", "ent:a", "cli", "ent:a", "Explain the queue?"],
+])
+def test_client_command_rewrite_removes_echo_without_losing_block_text(blocks):
+    history = [{"role": role, "content": [{"text": part} for part in blocks]}
                for role in ("user", "assistant")]
     assert bridge._extract_context(history) == "[user] Explain the queue?\n[assistant] Explain the queue?"
+
+
+@pytest.mark.parametrize("blocks", [["cli", "tools"], ["client:a", "cli", "tools"]])
+def test_client_command_preserves_body_block_separators(blocks):
+    history = [{"role": "assistant", "content": blocks}]
+    assert bridge._extract_context(history, command_client_id="a") == "[assistant] cli tools"
 
 
 def test_later_conflicting_client_command_cannot_retarget_session(monkeypatch):
