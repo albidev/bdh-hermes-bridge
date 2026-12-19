@@ -8,6 +8,7 @@ import re
 
 
 _SELECTOR = re.compile(r"client:([A-Za-z0-9][A-Za-z0-9._-]*)(?=\s|$)")
+_GENERATED_SELECTOR = re.compile(r"(?:^[ \t>]*|(?<!\w))client:[A-Za-z0-9][A-Za-z0-9._-]*[ \t]*", re.MULTILINE)
 _CONTENT_JSON_PREFIX = "\x00json:"  # Hermes SessionDB structured content sentinel
 
 
@@ -78,6 +79,11 @@ def matches_message(parts, original):
             return False
         offset += len(fragment)
     return offset == len(target)
+
+
+def clean_generated_text(text):
+    """Remove selector echoes, including Markdown quotes, never grant scope."""
+    return _GENERATED_SELECTOR.sub("", text).strip()
 
 
 def without_selector(parts, client_id=None):

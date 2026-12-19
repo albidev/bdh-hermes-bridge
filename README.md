@@ -233,8 +233,10 @@ history, the bridge cannot detect an earlier command after restart.
 
 Hermes receives the user's original chat message unchanged. The prefix is
 removed from the bridge's retrieval query, per-turn write
-and session-synthesis buffer, including leading assistant echoes in command
-sessions. On commands and bound follow-ups, the rewriter receives only the
+and session-synthesis buffer. In command sessions the bridge also removes
+selector tokens from generated query variants and assistant replies, including
+Markdown quotes. A conflicting scope in the post-hook blocks both the write
+and synthesis buffering. On commands and bound follow-ups, the rewriter receives only the
 current request without the prefix. Raw history can include rejected turns
 and replies with no verified scope. The selector is not added as
 system-prompt routing metadata. A

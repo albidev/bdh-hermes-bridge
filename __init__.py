@@ -1584,6 +1584,10 @@ def _remember_turn_state(kwargs, user_message, *, scope_resolution=None, expecte
             # Legacy alias retained for old callers during the v1→v2 rollout.
             "should_query": None,
         }
+        if state["command_client_id"] and not state["scope_error"]:
+            state["resolver_binding"] = resolution["resolver_binding"]
+            if kwargs.get("session_id"):
+                state["command_binding"] = _session_scope_bindings[str(kwargs["session_id"])]
         _turn_states[key] = state
         _cleanup_turn_states_locked(now)
     return state
@@ -1621,7 +1625,17 @@ def _pop_turn_state(kwargs):
         return None
     with _bdh_state_lock:
         _cleanup_turn_states_locked(time.time())
-        return _turn_states.pop(key, None)
+        state = _turn_states.pop(key, None)
+        if state and state.get("command_client_id"):
+            # A post-hook must belong to the same live binding, not a
+            # later session reusing the key after finalize/reset.
+            sid = kwargs.get("session_id")
+            binding = state.get("command_binding")
+            if bool(sid) != (binding is not None):
+                return None
+            if sid and _session_scope_bindings.get(str(sid)) is not binding:
+                return None
+        return state
 
 
 # ---------------------------------------------------------------------------
@@ -2593,6 +2607,17 @@ def _on_pre_llm_call(**kwargs):
 
             # Call the rewrite LLM (classify + rewrite in one shot)
             rewrite_result = _rewrite_query(msg, context_text)
+            if command_client_id is not None and rewrite_result is not None:
+                # Preserve the route decision, but never trust a generated
+                # selector as part of the read or write seed or its variants.
+                clean = client_command.clean_generated_text
+                rewrite_result = dict(
+                    rewrite_result,
+                    query=clean(rewrite_result.get("query") or "") or msg,
+                    search_query=clean(rewrite_result.get("search_query") or ""),
+                    sub_queries=[clean(q) for q in rewrite_result.get("sub_queries") or []
+                                 if isinstance(q, str)],
+                )
 
             if rewrite_result is not None:
                 should_retrieve = rewrite_result.get(
@@ -2718,7 +2743,12 @@ def _on_post_api_request(**kwargs):
         raw_content = getattr(assistant_msg, "content", "")
         parts = client_command.text_parts(raw_content)
         if turn_state and turn_state.get("command_client_id"):
-            text = client_command.without_selector(parts, turn_state["command_client_id"])
+            client_id = turn_state["command_client_id"]
+            current = _command_binding_context(kwargs, client_id, turn_state["vault_id"])
+            if not _resolver_binding_matches(turn_state, current):
+                logger.warning("[bdh-bridge] write skipped — conflicting post-hook scope")
+                return
+            text = client_command.clean_generated_text(client_command.without_selector(parts, client_id))
         else:
             text = " ".join(parts)
         if not text.strip():
