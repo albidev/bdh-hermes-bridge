@@ -998,6 +998,12 @@ def _profile_scoped_vault_resolver_spec():
     return value
 
 
+def _scope_map_configured():
+    # An empty object or unreadable file must not enable single-vault writes.
+    return bool(os.environ.get("BDH_VAULT_SCOPE_MAP_FILE", "").strip()
+                or os.environ.get("BDH_VAULT_SCOPE_MAP_JSON", "").strip())
+
+
 def _vault_resolver_input(kwargs):
     """Build the resolver's allowlisted, message-free hook context."""
     context = {}
@@ -1622,6 +1628,11 @@ def _remember_turn_state(kwargs, user_message, *, scope_resolution=None, expecte
             "user_message": user_message,
             "vault_id": resolution.get("vault_id"),
             "vault_resolved": not resolution.get("error"),
+            # Capture the decision before the originating profile goes away.
+            # An unbound profile default can still be used for ordinary reads.
+            "missing_write_scope": not resolution.get("scoped") and (
+                resolution.get("resolver_abstained", False) or _scope_map_configured()
+            ),
             "scope_key": resolution.get("scope_key"),
             "scope_error": resolution.get("error"),
             "command_client_id": resolution.get("command_client_id"),
@@ -1845,9 +1856,20 @@ def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None
                 _session_finalize_requested.discard(session_id)
             return
         synthesis_vault_id = next(iter(scopes))
-        if not synthesis_vault_id and not all(t.get("resolved_default") is True for t in buf):
-            logger.warning("[bdh-bridge] unresolved legacy scope — session retained, not sent")
-            return
+        if not _scope_text(synthesis_vault_id):
+            if synthesis_vault_id is not None or not all(t.get("resolved_default") is True for t in buf):
+                logger.warning("[bdh-bridge] unresolved legacy scope — session retained, not sent")
+                return
+            # Restored single-vault epochs can predate scoped routing. Never
+            # reinterpret them using the current default or a later binding.
+            try:
+                scoped = _scope_map_configured() or _profile_scoped_vault_resolver_spec() is not None
+            except Exception:
+                logger.warning("[bdh-bridge] routing configuration unavailable — synthesis skipped")
+                return
+            if scoped:
+                logger.warning("[bdh-bridge] missing vault scope — synthesis skipped")
+                return
 
         # Compact the transcript, keeping user questions and assistant answers.
         transcript, accepted_count, context_only_count = _build_session_transcript(buf)
@@ -2878,6 +2900,9 @@ def _on_post_api_request(**kwargs):
         session_id = kwargs.get("session_id")
         captured_vault_id = turn_state.get("vault_id")
         vault_resolved = turn_state.get("vault_resolved", False)
+        if turn_state.get("missing_write_scope"):
+            logger.warning("[bdh-bridge] missing vault scope — write and synthesis buffering skipped")
+            return
         if store_candidate is False:
             # v0.10.0: turns that are not durable enough for a direct write can
             # still carry causal context needed by later turns in the same

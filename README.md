@@ -190,6 +190,14 @@ overridden by the resolver. A malformed matching map entry also blocks
 resolver fallback. If a scope map cannot be loaded, a configured resolver is
 not consulted to bypass that map error.
 
+When a scope map or resolver is configured, automatic writes require a
+resolved scope or a matching session binding. Ordinary reads can still use
+the profile default, but that fallback alone does not authorize an assistant
+write or a synthesis turn (including context-only turns). The bridge logs
+`missing vault scope` and skips the write. Idle and final flushes also reject
+restored default-only buffers in scoped mode. With neither a map nor a
+resolver, single-vault deployments keep their existing fallback behavior.
+
 ### Explicit client command selector
 
 Prefix a request with the documented selector `client:<id>`:
