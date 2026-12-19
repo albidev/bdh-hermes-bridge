@@ -209,11 +209,20 @@ pluggable resolver, and the mapped ID is checked against the live `GET
 /api/vaults` registry before any automatic `/api/query`. An unknown selector
 causes no BDH request. Conflicting scope or identity fields in the hook and
 its metadata are rejected. An unregistered ID, an unavailable registry, or a
-registry error (even alongside a vault list) prevents the query.
+registry error (even alongside a vault list) prevents the query. Registry IDs
+must match literally. On later turns, conflicting hook fields still block the
+request, even when the selector is omitted.
+
+Bindings are in memory. After a restart, repeat the selector before continuing.
+If the supplied user history contains a command but the binding is gone, the
+bridge skips automatic reads and writes until a fresh command is validated.
+It never restores permissions from history. If the caller omits or truncates
+history, the bridge cannot detect an earlier command after restart.
 
 Hermes receives the user's original chat message unchanged. The prefix is
-removed from the bridge's retrieval query, per-turn write state, and
-session-synthesis buffer; it is not added as system-prompt routing metadata. A
+removed from the bridge's retrieval query, rewrite history, per-turn write
+and session-synthesis buffer, including leading assistant echoes in command
+sessions. It is not added as system-prompt routing metadata. A
 free-form mention does not activate this command selector. The separate
 optional semantic retrieval overlay remains retrieval-only and unchanged; it
 does not authorize writes.

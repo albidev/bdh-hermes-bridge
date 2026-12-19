@@ -35,16 +35,17 @@ def parse_client_command(message):
 
 
 def unsafe_for_session_replay(content) -> bool:
-    """Veto command sessions, including malformed selectors and split text blocks."""
-    if not isinstance(content, str):
-        return content is not None
-    if not content.startswith(_CONTENT_JSON_PREFIX):
-        return has_client_prefix(content)
-    try:
-        decoded = json.loads(content[len(_CONTENT_JSON_PREFIX):])
-    except (ValueError, RecursionError):
-        return True
-    blocks = decoded if isinstance(decoded, list) else [decoded]
+    """Veto command sessions in live history or serialized SessionDB rows."""
+    if isinstance(content, str):
+        if not content.startswith(_CONTENT_JSON_PREFIX):
+            return has_client_prefix(content)
+        try:
+            content = json.loads(content[len(_CONTENT_JSON_PREFIX):])
+        except (ValueError, RecursionError):
+            return True
+    if content is None:
+        return False
+    blocks = content if isinstance(content, list) else [content]
     parts = []
     for block in blocks:
         text = block.get("text", "") if isinstance(block, dict) else block
@@ -52,3 +53,17 @@ def unsafe_for_session_replay(content) -> bool:
             return True
         parts.append(text)
     return has_client_prefix("".join(parts))
+
+
+def without_selector(text, compact=None, client_id=None):
+    """Strip a leading command or echo for BDH, never for authorization.
+
+    Prefer the normal space between blocks. Join fragments without a space
+    when they split the prefix or the known client ID itself.
+    """
+    present, parsed, body, error = parse_client_command(text)
+    if compact and has_client_prefix(compact) and (
+        not present or error or (client_id and parsed.casefold() != client_id.casefold())
+    ):
+        _, _, body, error = parse_client_command(compact)
+    return "" if error else body
