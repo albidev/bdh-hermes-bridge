@@ -2523,6 +2523,15 @@ def _on_pre_llm_call(**kwargs):
         command_present, command_client_id, msg, command_error = client_command.parse_client_command(
             original_msg
         )
+        # Scope resolution itself can contact the registry. Leave the slot
+        # unvalidated even if the post-hook omits the original source.
+        if _is_cron_source(kwargs.get("platform"), kwargs.get("source")) and not _cron_has_bdh_opt_in(msg):
+            logger.info("[bdh-bridge] automatic retrieval skipped — cron source is deny-by-default")
+            return None
+        if _is_prompt_blacklisted(msg):
+            logger.info("[bdh-bridge] automatic retrieval skipped — prompt is blacklisted")
+            return None
+
         command_scope_resolution = None
         state_kwargs = kwargs
         if not command_present and binding is not None:
@@ -2594,14 +2603,6 @@ def _on_pre_llm_call(**kwargs):
                         retrieval_vault_id,
                     )
         # ──────────────────────────────────────────────────────────────────
-
-        if _is_cron_source(kwargs.get("platform"), kwargs.get("source")) and not _cron_has_bdh_opt_in(msg):
-            logger.info("[bdh-bridge] automatic retrieval skipped — cron source is deny-by-default")
-            return None
-
-        if _is_prompt_blacklisted(msg):
-            logger.info("[bdh-bridge] automatic retrieval skipped — prompt is blacklisted")
-            return None
 
         # ── Query rewrite pipeline ──────────────────────────────────────
         bdh_search_query = msg[:1500]
@@ -2779,7 +2780,7 @@ def _on_post_api_request(**kwargs):
             if not _resolver_binding_matches(turn_state, current):
                 logger.warning("[bdh-bridge] write skipped — conflicting post-hook scope")
                 return
-            text = client_command.clean_generated_text(client_command.without_selector(parts, client_id))
+            text = client_command.without_selector(parts, client_id).strip()
         else:
             text = " ".join(parts)
         if not text.strip():

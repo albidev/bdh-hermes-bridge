@@ -4333,6 +4333,51 @@ def test_client_command_late_post_cannot_write_after_rebinding(monkeypatch):
     assert writes == ["vault-b"]
 
 
+@pytest.mark.parametrize("gate", ["platform", "source", "blacklist"])
+def test_client_command_checks_isolation_before_registry(monkeypatch, gate):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
+    sid = f"command-gate-{gate}"
+    source = {} if gate == "blacklist" else {gate: "cron"}
+    monkeypatch.setattr(bridge, "_is_prompt_blacklisted", lambda text: gate == "blacklist" and "private" in text)
+    bridge._on_pre_llm_call(**source, session_id=sid, turn_id=1,
+                            user_message="client:a Explain the private deployment schedule?")
+    bridge._on_post_api_request(session_id=sid, turn_id=1, finish_reason="stop",
+                                assistant_message=types.SimpleNamespace(content="private answer"))
+    assert requests == writes == []
+    assert sid not in bridge._session_scope_bindings
+
+    bridge._on_pre_llm_call(**source, session_id=sid, turn_id=2,
+                            user_message="client:a [BDH:ALLOW-CRON] Explain the queue implementation?")
+    assert [path for path, _, _ in requests] == ["/api/vaults", "/api/query"]
+    requests.clear()
+    bridge._on_pre_llm_call(**source, session_id=sid, turn_id=3,
+                            user_message="Explain the private deployment schedule?")
+    assert requests == []
+
+
+def test_client_command_preserves_urls_in_generated_text(monkeypatch):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    url = "https://client:8443/health"
+    monkeypatch.setattr(bridge, "_rewrite_query", lambda msg, ctx: {
+        "should_retrieve": True, "store_candidate": True, "query": "client:a Check " + url,
+        "search_query": "client:a " + url, "sub_queries": [url],
+    })
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda query, **kw: writes.append((query, kw["user_prompt"])))
+    common = {"session_id": "command-url", "turn_id": 1}
+    bridge._on_pre_llm_call(**common, user_message="client:a Explain the health endpoint?")
+    bridge._on_post_api_request(**common, finish_reason="stop",
+                                assistant_message=types.SimpleNamespace(content="> client:a Check " + url))
+    assert requests[-1][1]["query"] == "Check " + url
+    assert "client:a" not in json.dumps(requests)
+    assert writes == [("Check " + url, "Check " + url)]
+
+
 def test_client_command_drops_generated_selectors_from_all_query_fields(monkeypatch):
     _set_scope_map(monkeypatch, {"client:a": "vault-a"})
     requests, writes = [], []

@@ -8,7 +8,11 @@ import re
 
 
 _SELECTOR = re.compile(r"client:([A-Za-z0-9][A-Za-z0-9._-]*)(?=\s|$)")
-_GENERATED_SELECTOR = re.compile(r"(?:^[ \t>]*|(?<!\w))client:[A-Za-z0-9][A-Za-z0-9._-]*[ \t]*", re.MULTILINE)
+# Match standalone echoes and Markdown quotes, not URL hosts, paths or ports.
+_GENERATED_SELECTOR = re.compile(
+    r"(?:^[ \t>]*|(?<=[\s`'\"(\[{>*“‘]))client:[A-Za-z0-9][A-Za-z0-9._-]*"
+    r"(?=$|[\s`'\")\]}>*,;:!?“”’])[ \t]*", re.MULTILINE,
+)
 _CONTENT_JSON_PREFIX = "\x00json:"  # Hermes SessionDB structured content sentinel
 
 
@@ -114,5 +118,4 @@ def without_selector(parts, client_id=None):
             rendered.append(" ")
         rendered.append(part)
         offset += len(part)
-    _, _, body, error = parse_client_command("".join(rendered))
-    return "" if error else body
+    return clean_generated_text("".join(rendered))
