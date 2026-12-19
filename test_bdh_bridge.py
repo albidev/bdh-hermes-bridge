@@ -3344,6 +3344,32 @@ def test_resolver_abstention_reuses_binding_before_scope_error(monkeypatch, seco
     assert [request["vault_id"] for request in requests] == ["client-a", "client-a"]
 
 
+def test_bound_resolver_scope_reuses_same_gateway_identity_on_abstention(monkeypatch):
+    _set_scope_map(monkeypatch, {})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    resolver_calls = []
+    requests = []
+
+    def resolve(_context):
+        resolver_calls.append(None)
+        return {"vault_id": "client-a"} if len(resolver_calls) == 1 else None
+
+    _set_vault_resolver(monkeypatch, resolve)
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: requests.append(kwargs) or {"response": ""},
+    )
+    common = {"session_id": "resolver-gateway-binding", "platform": "discord", "sender_id": "user-1"}
+    message = "Explain the architecture choices for this project in detail."
+
+    bridge._on_pre_llm_call(**common, turn_id=1, user_message=message)
+    bridge._on_pre_llm_call(**common, turn_id=2, user_message=message)
+
+    assert len(resolver_calls) == 2
+    assert [request["vault_id"] for request in requests] == ["client-a", "client-a"]
+
+
 def test_resolver_abstention_does_not_reuse_binding_for_new_unmapped_scope(monkeypatch):
     _set_scope_map(monkeypatch, {})
     resolver_calls = []
@@ -3515,12 +3541,13 @@ def test_resolver_selection_can_resolve_an_unmapped_explicit_scope(monkeypatch):
 
     resolution = bridge._resolve_hook_scope({"project_id": "not-in-map"})
 
-    assert resolution == {
+    assert {key: value for key, value in resolution.items() if key != "resolver_binding"} == {
         "vault_id": "dynamic-vault",
         "scope_key": "resolver",
         "scoped": True,
         "error": None,
     }
+    assert resolution["resolver_binding"] == {"project_id": "not-in-map"}
 
 
 def test_resolver_can_resolve_a_required_scope_without_scope_fields(monkeypatch):

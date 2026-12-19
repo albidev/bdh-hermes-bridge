@@ -961,6 +961,18 @@ _VAULT_RESOLVER_FIELDS = (
 )
 _VAULT_RESOLVER_METADATA_FIELDS = frozenset(field for field, _prefix in _SCOPE_ID_FIELDS)
 _VAULT_RESOLVER_IDENTITY_FIELDS = frozenset(("platform", "sender_id", "chat_id", "thread_id"))
+_VAULT_RESOLVER_BINDING_FIELDS = (
+    "session_id",
+    "platform",
+    "sender_id",
+    "parent_session_id",
+    "project_id",
+    "client_id",
+    "workspace_id",
+    "bdh_scope_id",
+    "chat_id",
+    "thread_id",
+)
 
 
 def _profile_scoped_vault_resolver_spec():
@@ -999,6 +1011,26 @@ def _vault_resolver_input(kwargs):
     return context
 
 
+def _vault_resolver_binding_context(context):
+    """Keep stable scope identifiers for safe same-session abstention checks."""
+    return {
+        field: context[field]
+        for field in _VAULT_RESOLVER_BINDING_FIELDS
+        if field in context
+    }
+
+
+def _resolver_binding_matches(existing, current):
+    """True when every scope signal on this turn agrees with its prior binding."""
+    bound = existing.get("resolver_binding")
+    if not isinstance(bound, dict) or not isinstance(current, dict):
+        return False
+    return all(
+        field == "session_id" or (field in bound and bound[field] == value)
+        for field, value in current.items()
+    )
+
+
 def _vault_resolver_failure(reason):
     reason = " ".join(str(reason).split())[:300] or "resolver failed"
     logger.warning("[bdh-bridge] vault resolver failed closed: %s", reason)
@@ -1030,12 +1062,14 @@ def _consult_vault_resolver(kwargs):
         else:
             module_name = "vault_resolver_loader"
         resolver_module = importlib.import_module(module_name)
-        result = resolver_module.invoke_vault_resolver(spec, _vault_resolver_input(kwargs))
+        context = _vault_resolver_input(kwargs)
+        resolver_binding = _vault_resolver_binding_context(context)
+        result = resolver_module.invoke_vault_resolver(spec, context)
     except Exception as exc:
         return _vault_resolver_failure(exc)
 
     if result is None:
-        return {"abstained": True}
+        return {"abstained": True, "resolver_binding": resolver_binding}
     if result.get("error") is not None:
         reason = result["error"]
         logger.warning("[bdh-bridge] vault resolver denied scope: %s", reason)
@@ -1050,6 +1084,7 @@ def _consult_vault_resolver(kwargs):
         "scope_key": "resolver",
         "scoped": True,
         "error": None,
+        "resolver_binding": resolver_binding,
     }
 
 
@@ -1085,16 +1120,19 @@ def _resolve_scope_with_resolver(kwargs, fallback_error=None):
             "error": None,
         }
     if resolution.get("abstained"):
+        abstention = {
+            "resolver_abstained": True,
+            "resolver_binding": resolution.get("resolver_binding"),
+        }
         if fallback_error is not None:
-            return {**fallback_error, "resolver_abstained": True}
+            return {**fallback_error, **abstention}
         fallback = {
             "vault_id": _resolve_vault_id(),
             "scope_key": None,
             "scoped": False,
             "error": None,
-            "resolver_abstained": True,
         }
-        return fallback
+        return {**fallback, **abstention}
     return resolution
 
 
@@ -1239,9 +1277,15 @@ def _bind_session_scope(kwargs, resolution):
                 resolution.get("resolver_abstained")
             ):
                 explicit, identity = _scope_candidates(kwargs)
-                if explicit or identity:
-                    if resolution.get("error"):
-                        return resolution
+                if existing.get("scope_key") == "resolver":
+                    matches = _resolver_binding_matches(
+                        existing, resolution.get("resolver_binding")
+                    )
+                elif explicit or identity:
+                    matches = existing.get("scope_key") in explicit + identity
+                else:
+                    matches = True
+                if not matches:
                     return {
                         **resolution,
                         "vault_id": None,
@@ -1277,6 +1321,7 @@ def _bind_session_scope(kwargs, resolution):
             _session_scope_bindings[session_id] = {
                 "vault_id": resolution.get("vault_id"),
                 "scope_key": resolution.get("scope_key"),
+                "resolver_binding": resolution.get("resolver_binding"),
             }
     return resolution
 
