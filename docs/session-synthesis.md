@@ -141,7 +141,42 @@ The bridge records `write_scope` with each turn. `scoped` requires a concrete va
 
 **Upgrade:** a non-routed single-profile deployment without a scope map or resolver continues to accept older turns with a named vault or `resolved_default: true`, including sessions continued after upgrade. In scoped or multiplexed deployments these older records cannot distinguish a real binding from fallback after resolver abstention. Reconcile such buffers before upgrading: the bridge retains ambiguous epochs without sending them. Do not assign scope from transcript text.
 
-For a multiplex deployment that has **always shared one vault**, stop writers and back up the ledger. Verify that every profile used that same destination and none used scoped routing. Drain the original `BDH_SESSION_SYNTH_BUFFER_FILE` with one non-routed worker using that destination and the same state database. Check active and pending entries and delivery receipts before resuming multiplexing. Never use this procedure for a mixed or unknown history, or disable a resolver to force delivery.
+**One-time drain for multiplex installations that have always shared one vault.** Stop all writers and watchers, back up the ledger and attempt records, and verify that no profile ever used scoped routing. Never do this for mixed or unknown history, or disable a resolver to force delivery. Keep the Harness endpoint, registry and default fixed during the drain. A legacy `resolved_default` request omits `vault_id`: `BDH_VAULT_ID` does **not** pin its destination. Verify the actual Harness `default_vault` against the historical destination.
+
+A restart alone does not trigger an already-idle epoch: the watcher needs a live-to-idle transition. For each reviewed, inactive session, use a fresh non-routed Python process in the bridge checkout with the original `HERMES_HOME`, `BDH_SESSION_SYNTH_BUFFER_FILE`, endpoint and synthesis settings. Set `DRAIN_SESSION`, `DRAIN_API` and `DRAIN_VAULT` to the verified session ID, exact API base URL and historical vault ID. This is a **real synthesis write**, not a verification probe. The following invokes the same explicit idle flush as the delivery tests, without starting a watcher:
+
+```python
+import os
+from pathlib import Path
+import __init__ as bridge
+
+sid, api, vault = (os.environ[k] for k in ("DRAIN_SESSION", "DRAIN_API", "DRAIN_VAULT"))
+if (not sid or not vault.strip() or bridge._current_bdh_api() != api
+        or not bridge._SESSION_SYNTH_ENABLED or bridge._scope_map_configured()
+        or bridge._profile_scoped_vault_resolver_spec() is not None):
+    raise SystemExit("Check the original single-vault configuration")
+store = bridge.DurableSessionBuffer(os.environ["BDH_SESSION_SYNTH_BUFFER_FILE"],
+                                    home=Path(os.environ["HERMES_HOME"]))
+turns = store.snapshot(sid)
+ids = {t.get("vault_id") for t in turns}
+if (len(turns) < bridge._SESSION_SYNTH_MIN_TURNS or ids not in ({None}, {vault})
+        or not bridge._synthesis_scope_allowed(turns, turns[0].get("vault_id"))):
+    raise SystemExit("Keep the epoch for reconciliation")
+registry = bridge._bdh_request("/api/vaults") or {}
+if (registry.get("error") or registry.get("errors") or registry.get("ok", True) is not True
+        or registry.get("success", True) is not True
+        or [v["id"] for v in registry.get("vaults", [])].count(vault) != 1
+        or (None in ids and registry.get("default_vault") != vault)):
+    raise SystemExit("Destination mismatch")
+bridge._session_buffer_store = store
+bridge._session_buffers[sid] = turns
+confirmed = []
+bridge._flush_session_synthesis(sid, final=False, wait=True, on_success=confirmed.append)
+if not confirmed:
+    raise SystemExit("Not confirmed: inspect active and pending records; do not retry")
+```
+
+Check active and pending entries and delivery receipts before resuming multiplexing. Leave short sessions intact. Never replay a pending claim or restore a backup over newer delivery records.
 
 When the durable buffer is active, dispatch moves the exact active epoch into `pending` in the same locked file, keyed by an opaque attempt token. Only that token is removed on confirmation, even if a newer epoch has started. A worker launch failure, timeout, unreadable audit, invalid receipt or staging error leaves the claim available for manual reconciliation. Pending entries are not active turns and are not automatically reposted on startup. They contain private transcript text: protect the file, back it up before migration and stop old writers before upgrading. Older versions do not preserve `pending` on rewrite.
 
