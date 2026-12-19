@@ -507,6 +507,7 @@ class TranscriptIdleWatcher:
         if vault_id:
             for turn in turns:
                 turn["vault_id"] = vault_id
+                turn["write_scope"] = "scoped"
         return turns[-200:]
 
 

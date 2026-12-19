@@ -998,6 +998,24 @@ def _profile_scoped_vault_resolver_spec():
     return value
 
 
+def _synthesis_profile_stamp():
+    """Compare Hermes profile identities without recording paths or credentials."""
+    try:
+        from agent.secret_scope import current_secret_scope_home
+        home = current_secret_scope_home()
+        if home:
+            return hashlib.sha256(os.fsencode(Path(home).resolve())).hexdigest()
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        pass  # Older Hermes or no reliable profile identity.
+    return None
+
+
+def _scope_map_configured():
+    # An empty object or unreadable file must not enable single-vault writes.
+    return bool(os.environ.get("BDH_VAULT_SCOPE_MAP_FILE", "").strip()
+                or os.environ.get("BDH_VAULT_SCOPE_MAP_JSON", "").strip())
+
+
 def _vault_resolver_input(kwargs):
     """Build the resolver's allowlisted, message-free hook context."""
     context = {}
@@ -1617,11 +1635,21 @@ def _remember_turn_state(kwargs, user_message, *, scope_resolution=None, expecte
             return {"scope_error": "client command validation in progress"}
         resolution = _bind_session_scope_locked(kwargs, scope_resolution, expected_binding=expected_binding)
         _turn_states.pop(key, None)
+        # A profile fallback is read-only when routing is configured. Capture
+        # write authority here; the idle worker may serve a different profile.
+        write_scope = None
+        if not resolution.get("error"):
+            if resolution.get("scoped"):
+                write_scope = "scoped"
+            elif not resolution.get("resolver_abstained") and not _scope_map_configured():
+                write_scope = "single_vault"
         state = {
             "created_at": now,
             "user_message": user_message,
             "vault_id": resolution.get("vault_id"),
             "vault_resolved": not resolution.get("error"),
+            "write_scope": write_scope,
+            "scope_owner": _synthesis_profile_stamp() if write_scope == "single_vault" else None,
             "scope_key": resolution.get("scope_key"),
             "scope_error": resolution.get("error"),
             "command_client_id": resolution.get("command_client_id"),
@@ -1712,8 +1740,8 @@ def _persist_turns_locked(session_id):
 
 
 def _remember_session_turn(session_id, user_message, assistant_text,
-                           vault_id=None, context_only=False, *, vault_resolved=False,
-                           expected_binding=None):
+                           vault_id=None, context_only=False, *, write_scope="scoped",
+                           scope_owner=None, expected_binding=None):
     """Append one safe turn and its resolved vault to the session buffer.
 
     ``context_only=False`` means the turn was already written directly to BDH
@@ -1738,12 +1766,11 @@ def _remember_session_turn(session_id, user_message, assistant_text,
             "user": (user_message or "")[:_SESSION_TURN_USER_MAX_CHARS],
             "assistant": (assistant_text or "")[:_SESSION_TURN_ASSISTANT_MAX_CHARS],
             "vault_id": vault_id,
+            "write_scope": write_scope,
             "context_only": bool(context_only),
         }
-        # A successfully resolved *absence* of an override is different from
-        # a legacy turn with unknown provenance. Preserve it across restarts.
-        if vault_id is None and vault_resolved:
-            entry["resolved_default"] = True
+        if scope_owner and write_scope == "single_vault":
+            entry["scope_owner"] = scope_owner
         pending = _unsaved_turns.setdefault(session_id, [])
         pending.append(entry)
         del pending[:-200]
@@ -1793,6 +1820,46 @@ def _refresh_epoch_locked(session_id, store):
     else:
         _session_buffers.pop(session_id, None)
     logger.warning("[bdh-bridge] durable session changed — synthesis deferred")
+
+
+def _synthesis_scope_allowed(turns, vault_id):
+    """Check a uniform vault epoch before claiming or dispatching it."""
+    valid_id = _scope_text(vault_id) is not None
+    fallback = [t for t in turns if t.get("write_scope") != "scoped"]
+    if not fallback:
+        return valid_id
+    if _scope_map_configured() or (not valid_id and (vault_id is not None or len(fallback) != len(turns))):
+        return False
+    try:
+        from agent import secret_scope
+    except ImportError:
+        secret_scope = None
+    try:
+        if secret_scope is not None:
+            routed = getattr(secret_scope, "serves_routed_profile", None)
+            if secret_scope.is_multiplex_active() or (routed is not None and routed()):
+                # An unbound idle worker has no profile configuration to consult.
+                # A bound resolver can veto fallback, never grant it. Ignore it
+                # only when Hermes positively identifies a different profile.
+                if not all(t.get("write_scope") == "single_vault" for t in fallback):
+                    return False
+                if secret_scope.current_secret_scope() is None and secret_scope.is_multiplex_active():
+                    return True
+                worker = _synthesis_profile_stamp()
+                if worker and all(t.get("scope_owner") and t["scope_owner"] != worker for t in fallback):
+                    return True
+                return _profile_scoped_vault_resolver_spec() is None
+        if _profile_scoped_vault_resolver_spec() is not None:
+            return False
+    except Exception:
+        return False
+    # Non-routed single-profile upgrade: legacy records are safe only if
+    # they already named a vault or explicitly chose the Harness default.
+    return all(
+        t.get("write_scope") == "single_vault"
+        or ("write_scope" not in t and (valid_id or t.get("resolved_default") is True))
+        for t in fallback
+    )
 
 
 def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None,
@@ -1845,8 +1912,8 @@ def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None
                 _session_finalize_requested.discard(session_id)
             return
         synthesis_vault_id = next(iter(scopes))
-        if not synthesis_vault_id and not all(t.get("resolved_default") is True for t in buf):
-            logger.warning("[bdh-bridge] unresolved legacy scope — session retained, not sent")
+        if not _synthesis_scope_allowed(buf, synthesis_vault_id):
+            logger.warning("[bdh-bridge] missing vault scope — synthesis skipped; session retained")
             return
 
         # Compact the transcript, keeping user questions and assistant answers.
@@ -2878,6 +2945,10 @@ def _on_post_api_request(**kwargs):
         session_id = kwargs.get("session_id")
         captured_vault_id = turn_state.get("vault_id")
         vault_resolved = turn_state.get("vault_resolved", False)
+        write_scope = turn_state.get("write_scope")
+        if write_scope is None:
+            logger.warning("[bdh-bridge] missing vault scope — write and synthesis buffering skipped")
+            return
         if store_candidate is False:
             # v0.10.0: turns that are not durable enough for a direct write can
             # still carry causal context needed by later turns in the same
@@ -2886,7 +2957,8 @@ def _on_post_api_request(**kwargs):
             # in-flight assistant_response writes.
             _remember_session_turn(
                 session_id, user_message, text, captured_vault_id,
-                context_only=True, vault_resolved=vault_resolved,
+                context_only=True, write_scope=write_scope,
+                scope_owner=turn_state.get("scope_owner"),
                 expected_binding=turn_state.get("command_binding"),
             )
             logger.info("[bdh-bridge] write skipped — store_candidate=false; retained as context_only")
@@ -2922,7 +2994,7 @@ def _on_post_api_request(**kwargs):
                 vault_id=captured_vault_id, vault_resolved=vault_resolved,
                 on_success=lambda: _remember_session_turn(
                     session_id, user_message, text, captured_vault_id,
-                    vault_resolved=vault_resolved,
+                    write_scope=write_scope, scope_owner=turn_state.get("scope_owner"),
                 ),
                 on_complete=(
                     lambda: _session_write_complete(session_id)

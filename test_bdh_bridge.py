@@ -2300,6 +2300,92 @@ def _set_registry_request(monkeypatch, vault_ids, requests):
     monkeypatch.setattr(bridge, "_bdh_request", fake_request)
 
 
+@pytest.mark.parametrize("mode", ["legacy", "map", "empty-map", "bad-file", "resolver", "profile-default"])
+def test_scoped_synthesis_requires_a_bound_destination(monkeypatch, caplog, mode):
+    _enable_synth(monkeypatch, min_turns=1)
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    if mode in ("legacy", "resolver", "bad-file"):
+        monkeypatch.delenv("BDH_VAULT_SCOPE_MAP_JSON")
+    if mode == "resolver":
+        _set_vault_resolver(monkeypatch, lambda context: None)
+    elif mode == "empty-map":
+        _set_scope_map(monkeypatch, {})
+    elif mode == "bad-file":
+        monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_FILE", "missing-map.json")
+    elif mode == "profile-default":
+        monkeypatch.setenv("BDH_VAULT_ID", "core")
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", False)
+    requests = []
+    _set_registry_request(monkeypatch, ["core", "vault-a"], requests)
+    send = bridge._bdh_query_async
+
+    def immediate(*args, **kwargs):
+        kwargs["wait"] = True
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(bridge, "_bdh_query_async", immediate)
+    sid = f"scope-required-{mode}"
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1,
+                            user_message="Explain the architecture of our new queue service?")
+    # A worker or lifecycle hook may no longer see the originating profile.
+    monkeypatch.delenv("BDH_VAULT_RESOLVER", raising=False)
+    monkeypatch.delenv("BDH_VAULT_SCOPE_MAP_JSON", raising=False)
+    monkeypatch.delenv("BDH_VAULT_SCOPE_MAP_FILE", raising=False)
+    bridge._on_post_api_request(
+        session_id=sid, turn_id=1, finish_reason="stop",
+        assistant_message=types.SimpleNamespace(content="The queue uses a transactional outbox."),
+    )
+    bridge._on_session_finalize(session_id=sid)
+    queries = [data for path, data, _ in requests if path == "/api/query"]
+    if mode == "legacy":
+        assert [q["source"] for q in queries] == [
+            "automatic_retrieval", "assistant_response", "session_synthesis",
+        ]
+        assert all("vault_id" not in q for q in queries)
+    else:
+        assert [q["source"] for q in queries] == ["automatic_retrieval"]
+        assert "missing vault scope" in caplog.text
+
+
+def test_scoped_synthesis_excludes_unbound_context(monkeypatch, caplog):
+    _enable_synth(monkeypatch, min_turns=1)
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    ids = {"session_id": "unbound-context", "turn_id": 1}
+    state = bridge._remember_turn_state(ids, "Please clarify the previous decision.")
+    state["store_candidate"] = False
+    bridge._on_post_api_request(
+        **ids, finish_reason="stop", assistant_message=types.SimpleNamespace(content="Clarification."),
+    )
+    assert ids["session_id"] not in bridge._session_buffers
+    assert "missing vault scope" in caplog.text
+
+
+@pytest.mark.parametrize("final", [True, False])
+@pytest.mark.parametrize("mode", ["map", "resolver", "unavailable"])
+def test_scoped_synthesis_rejects_restored_default(monkeypatch, caplog, final, mode):
+    _enable_synth(monkeypatch, min_turns=1)
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    if mode != "map":
+        monkeypatch.delenv("BDH_VAULT_SCOPE_MAP_JSON")
+        if mode == "resolver":
+            _set_vault_resolver(monkeypatch, lambda context: pytest.fail("must not re-resolve"))
+        else:
+            def unavailable():
+                raise RuntimeError("profile unavailable")
+
+            monkeypatch.setattr(bridge, "_profile_scoped_vault_resolver_spec", unavailable)
+    sid = "restored-default"
+    bridge._session_buffers[sid] = [
+        {"user": "question", "assistant": "answer", "vault_id": None,
+         "context_only": True, "resolved_default": True},
+    ]
+    calls = []
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: calls.append(kw))
+    bridge._flush_session_synthesis(sid, final=final)
+    assert not calls
+    assert "synthesis skipped" in caplog.text
+
+
 def test_project_scope_resolves_from_explicit_configured_map(monkeypatch):
     """An explicit project identity maps to its vault without text inference."""
     _set_scope_map(
