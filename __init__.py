@@ -1032,6 +1032,12 @@ def _resolver_binding_matches(existing, current):
     bound = existing.get("resolver_binding")
     if not isinstance(bound, dict) or not isinstance(current, dict):
         return False
+    # Turn keys stringify IDs for compatibility. A lookup hit alone cannot
+    # authorize a different typed session (e.g. 37 versus "37").
+    if existing.get("command_client_id"):
+        sid = current.get("session_id")
+        if type(sid) is not type(bound.get("session_id")) or sid != bound.get("session_id"):
+            return False
     return all(
         field == "session_id" or (field in bound and bound[field] == value)
         for field, value in current.items()

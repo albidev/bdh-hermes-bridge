@@ -4475,9 +4475,31 @@ def test_client_command_session_metadata_never_supplies_authority(monkeypatch, t
     assert requests == writes == []
 
 
+@pytest.mark.parametrize("sid, alias", [(37, "37"), ("38", 38)])
+def test_client_command_session_id_type_must_match(monkeypatch, sid, alias):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw["vault_id"]))
+    prompt = "Explain the queue implementation?"
+    reply = {"finish_reason": "stop", "assistant_message": types.SimpleNamespace(content="answer")}
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message="client:a " + prompt)
+    assert requests[-1][1]["vault_id"] == "vault-a"
+    requests.clear()
+    bridge._on_post_api_request(session_id=alias, turn_id=1, **reply)
+    bridge._on_pre_llm_call(session_id=alias, turn_id=2, user_message=prompt)
+    bridge._on_post_api_request(session_id=sid, turn_id=2, **reply)
+    assert requests == writes == []
+    bridge._on_pre_llm_call(session_id=sid, turn_id=3, user_message=prompt)
+    bridge._on_post_api_request(session_id=sid, turn_id=3, **reply)
+    assert writes == ["vault-a"]
+
+
+@pytest.mark.parametrize("split_host", [False, True])
 @pytest.mark.parametrize("prose", ["Done.", "Then read the status."])
-def test_client_command_preserves_prose_after_split_url(prose):
-    parts = ["> client:a Check https://", "client:8443/health", prose]
+def test_client_command_preserves_prose_after_split_url(prose, split_host):
+    parts = ["> client:a Check https://", "client:8443/health"]
+    parts = (parts if split_host else ["".join(parts)]) + [prose]
     assert bridge.client_command.without_selector(parts, "a") == f"Check https://client:8443/health {prose}"
 
 
@@ -4486,11 +4508,16 @@ def test_client_command_preserves_boundary_between_url_and_selector():
     assert bridge.client_command.without_selector(parts, "a") == "See https://example.org answer"
 
 
-@pytest.mark.parametrize("split", [8, 11, 17, 22])
+@pytest.mark.parametrize("split", [8, 11, 17, 19])
 def test_client_command_preserves_split_url_after_quote(split):
     url = "https://client:8443/health"
     parts = ["> client:a Check " + url[:split], url[split:]]
     assert bridge.client_command.without_selector(parts, "a") == "Check " + url
+
+
+def test_client_command_keeps_normal_separators_inside_ambiguous_path_text():
+    parts = ["Check https://client:8443/he", "alth"]
+    assert bridge.client_command.without_selector(parts, "a") == " ".join(parts)
 
 
 def test_client_command_preserves_urls_in_generated_text(monkeypatch):

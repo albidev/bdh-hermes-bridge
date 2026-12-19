@@ -221,7 +221,8 @@ such as `parent_session_id` and `sender_id` must match the binding exactly
 when supplied, whether in hook fields or metadata.
 
 Commands require a top-level `session_id` in both hooks. A `task_id` cannot
-replace it. A session ID in metadata must match the top-level ID; metadata
+replace it. The session ID must keep its type and value across hooks and
+turns. A session ID in metadata must match the top-level ID; metadata
 alone cannot authorize a session or trigger fallback to the default vault.
 For overlapping requests in one session, pass a distinct `turn_id` to both
 hooks for each request. Without it, the bridge has only one pending slot per
@@ -244,7 +245,10 @@ Hermes receives the user's original chat message unchanged. The prefix is
 removed from the bridge's retrieval query, per-turn write
 and session-synthesis buffer. In command sessions the bridge also removes
 selector tokens from generated query variants and assistant replies, including
-Markdown quotes. A conflicting scope in the post-hook blocks both the write
+Markdown quotes. The bridge preserves the usual spaces between assistant text
+blocks except inside selector echoes and split `https://client:port` or
+`http://client:port` authorities. It does not reconstruct arbitrary URL paths
+across blocks. A conflicting scope in the post-hook blocks both the write
 and synthesis buffering. On commands and bound follow-ups, the rewriter receives only the
 current request without the prefix. Raw history can include rejected turns
 and replies with no verified scope. The selector is not added as

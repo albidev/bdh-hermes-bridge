@@ -99,11 +99,8 @@ def without_selector(parts, client_id=None):
     # the ID is unknown, prefer the first boundary after at least one ID char.
     prefix = "client:"
     boundaries = set()
-    prose_starts = set()
     offset = 0
     for part in parts:
-        if len(part.split(None, 1)) > 1:
-            prose_starts.add(offset)
         offset += len(part)
         boundaries.add(offset)
     # Quotes and Markdown formatting can precede a split selector. Keep
@@ -115,20 +112,10 @@ def without_selector(parts, client_id=None):
             end = first + 1
         boundaries.difference_update(range(match.start() + 1, end))
     # Splitting a URL at its authority can turn a hostname into a standalone
-    # selector. Reassemble the URL before looking for generated echoes.
-    for url in re.finditer(r"(https?://client:[0-9]+)(?:[/?#][^\s<>\"`]*)?", compact, re.IGNORECASE):
-        rejoined = False
-        for pos in range(url.start() + 1, url.end()):
-            if pos not in boundaries:
-                continue
-            # Once the URL has been rejoined, prefer the normal separator
-            # for the next block rather than swallowing adjacent prose.
-            if pos > url.end(1) and (rejoined or pos in prose_starts):
-                break
-            if compact.startswith(prefix, pos) and compact[pos-2:pos] != "//":
-                break
-            boundaries.discard(pos)
-            rejoined = True
+    # selector. Only repair the authority, never guess whether the next
+    # text block continues a path or begins a new word.
+    for url in re.finditer(r"https?://client:[0-9]+[/?#]?", compact, re.IGNORECASE):
+        boundaries.difference_update(range(url.start() + 1, url.end()))
     rendered = []
     offset = 0
     for part in parts:
