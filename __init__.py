@@ -106,6 +106,7 @@ from urllib.error import HTTPError, URLError
 try:
     # Hermes loads standalone plugins as packages; use package-relative imports
     # so sibling modules resolve regardless of the loader's sys.path.
+    from .client_command import has_client_prefix, parse_client_command as _parse_client_command
     from .session_idle import SessionIdleWatcher
     from .session_buffer import DurableSessionBuffer, SessionAttempts
 except ImportError:
@@ -115,6 +116,7 @@ except ImportError:
     _plugin_dir = str(Path(__file__).resolve().parent)
     if _plugin_dir not in sys.path:
         sys.path.insert(0, _plugin_dir)
+    from client_command import has_client_prefix, parse_client_command as _parse_client_command
     from session_idle import SessionIdleWatcher
     from session_buffer import DurableSessionBuffer, SessionAttempts
 
@@ -804,10 +806,6 @@ _SCOPE_ID_FIELDS = (
 )
 _SCOPE_REQUIRED_FIELDS = ("bdh_scope_required", "scope_required", "client_scoped")
 _SCOPE_MAP_UNSET = object()
-_CLIENT_SELECTOR_PREFIX_RE = re.compile(r"^client:")
-_CLIENT_SELECTOR_RE = re.compile(
-    r"^client:([A-Za-z0-9][A-Za-z0-9._-]*)(?=\s|$)"
-)
 
 
 def _scope_text(value):
@@ -932,29 +930,6 @@ def _scope_map_match(scope_map, candidates, allow_unprefixed=False):
                 matches.append((vault_id, candidate))
                 break
     return matches
-
-
-def _parse_client_command(message):
-    """Extract only explicit leading ``client:<id>`` selectors."""
-    if not isinstance(message, str):
-        return False, None, message, None
-    remaining = message.lstrip()
-    if not _CLIENT_SELECTOR_PREFIX_RE.match(remaining):
-        return False, None, message, None
-
-    selectors = []
-    while _CLIENT_SELECTOR_PREFIX_RE.match(remaining):
-        match = _CLIENT_SELECTOR_RE.match(remaining)
-        if match is None:
-            return True, None, "", "malformed explicit client selector"
-        selectors.append(match.group(1))
-        remaining = remaining[match.end():].lstrip()
-
-    if len({selector.casefold() for selector in selectors}) > 1:
-        return True, None, remaining, "conflicting explicit client selectors"
-    if not remaining:
-        return True, None, "", "client selector requires a request"
-    return True, selectors[0], remaining, None
 
 
 def _scope_map_has_invalid_match(scope_map, candidates, allow_unprefixed=False):
@@ -1345,11 +1320,21 @@ def _resolve_client_command_scope(kwargs, client_id):
         return scope_kwargs, _client_command_error("client selector is unknown or unmapped")
     mapped_vault_id = matches[0][0]
 
-    hook_client_id = _hook_value(kwargs, "client_id")
-    if hook_client_id and hook_client_id.casefold() != client_id.casefold():
-        return scope_kwargs, _client_command_error(
-            "client command conflicts with the structured client scope"
-        )
+    # Check both carriers before injecting the selector: _hook_value alone
+    # would silently prefer a top-level value over contradictory metadata.
+    metadata = kwargs.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    for field in _VAULT_RESOLVER_METADATA_FIELDS | _VAULT_RESOLVER_IDENTITY_FIELDS:
+        values = {_scope_text(source.get(field)) for source in (kwargs, metadata)}
+        if field == "client_id":
+            values.add(client_id)
+        if len({value.casefold() for value in values if value}) > 1:
+            return scope_kwargs, _client_command_error("conflicting client command scope fields")
+        if field in _VAULT_RESOLVER_IDENTITY_FIELDS:
+            value = _hook_value(kwargs, field)
+            if value:
+                scope_kwargs[field] = value
     if any(value != mapped_vault_id for value in _explicit_hook_vault_values(kwargs)):
         return scope_kwargs, _client_command_error(
             "client command conflicts with the explicit vault"
@@ -1402,12 +1387,13 @@ def _bdh_vault_registry_ids():
             type(exc).__name__,
         )
         return None
-    vaults = result.get("vaults") if isinstance(result, dict) else None
-    if not isinstance(vaults, list):
+    if (not isinstance(result, dict) or result.get("error") or result.get("errors")
+            or result.get("ok", True) is not True or result.get("success", True) is not True
+            or not isinstance(result.get("vaults"), list)):
         logger.warning("[bdh-bridge] client selector registry response is invalid")
         return None
     ids = set()
-    for entry in vaults:
+    for entry in result["vaults"]:
         vault_id = _scope_text(entry.get("id")) if isinstance(entry, dict) else None
         if vault_id is None or vault_id in ids:
             logger.warning("[bdh-bridge] client selector registry response is invalid")
@@ -2280,24 +2266,35 @@ def _extract_context(conversation_history, n=_CONTEXT_MESSAGES_N,
         and msg.get("role") in {"user", "assistant"}
     ]
     lines = []
-    for msg in conversational[-n:]:
+    tail = conversational[-n:]
+    for index, msg in enumerate(tail):
         role = msg.get("role")
         content = msg.get("content", "")
-        # Handle Anthropic block format
+        # Text blocks can split at whitespace or in the middle of a word.
+        compact = None
         if isinstance(content, list):
-            content = " ".join(
+            parts = [
                 block.get("text", "") if isinstance(block, dict) else str(block)
                 for block in content
-            )
+            ]
+            compact = "".join(parts)
+            content = " ".join(parts)
         elif not isinstance(content, str):
             content = str(content)
         if role == "user":
-            command_present, _client_id, command_body, _command_error = _parse_client_command(content)
-            if command_present:
-                content = command_body
-        if not content.strip() or (
-            exclude_message and content.strip() == exclude_message.strip()
-        ):
+            # Compare before stripping: identical questions in earlier turns
+            # (or echoed by the assistant) are still useful evidence.
+            if index == len(tail) - 1 and exclude_message and any(
+                text.split() == exclude_message.split() for text in (content, compact) if text
+            ):
+                continue
+            # Inserting a space inside an ID would leak its suffix into the body.
+            if compact and has_client_prefix(compact):
+                content = compact
+            _, _, content, error = _parse_client_command(content)
+            if error:
+                continue
+        if not content.strip():
             continue
         # Truncate long messages
         snippet = content[:max_chars]
@@ -2549,7 +2546,7 @@ def _on_pre_llm_call(**kwargs):
         if _QUERY_REWRITE_ENABLED:
             # Extract context from conversation_history
             context_text = _extract_context(
-                kwargs.get("conversation_history"), exclude_message=msg
+                kwargs.get("conversation_history"), exclude_message=original_msg
             )
 
             # Call the rewrite LLM (classify + rewrite in one shot)

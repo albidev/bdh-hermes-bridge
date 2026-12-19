@@ -207,8 +207,9 @@ malformed, empty, conflicting, or unmapped selectors fail closed. The selector
 uses the existing scope map (`client:client-a` → a BDH vault ID), not the
 pluggable resolver, and the mapped ID is checked against the live `GET
 /api/vaults` registry before any automatic `/api/query`. An unknown selector
-causes no BDH request; an unregistered mapped ID or unavailable registry
-causes no query request.
+causes no BDH request. Conflicting scope or identity fields in the hook and
+its metadata are rejected. An unregistered ID, an unavailable registry, or a
+registry error (even alongside a vault list) prevents the query.
 
 Hermes receives the user's original chat message unchanged. The prefix is
 removed from the bridge's retrieval query, per-turn write state, and
@@ -216,6 +217,11 @@ session-synthesis buffer; it is not added as system-prompt routing metadata. A
 free-form mention does not activate this command selector. The separate
 optional semantic retrieval overlay remains retrieval-only and unchanged; it
 does not authorize writes.
+
+Only in-process synthesis has the verified session binding. The standalone
+session watcher skips the entire session if a stored user message starts with
+`client:`, even for malformed or inactive commands. It cannot safely choose a
+destination from the transcript or fall back to `core` for later turns.
 
 ### Optional vault resolver
 

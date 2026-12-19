@@ -20,6 +20,8 @@ Do not enable the plugin or turn on conversation hooks merely to test the standa
 
 The standalone session watcher handles TUI, Mission Control and Desktop 1:1 sessions. Hosted rooms use the separate room watcher and room registry; do not point both at the same ledger.
 
+The watcher skips sessions containing a leading `client:` command in any user message, including inactive or malformed commands. The transcript cannot prove which vault the live hook authorized. This check runs during reconstruction, not during the metadata-only `--check` preflight.
+
 Preflight, live selection and default-profile authorization use the same persisted surface. Modern SessionDB rows may be `local/desktop`, `gui/desktop` or `local/tui` (`source/created_source`). A `local` row alone is never sufficient. Legacy rows and databases without `created_source` still use their explicit surface; no Desktop UI or Hermes core changes are needed. Adding this source does not authorize synthesis by itself: the same actor policy applies. **On upgrade, an existing actor mapping or `allow_default_core_sessions: true` may make previously ignored Desktop sessions eligible**, including the bounded startup backlog. Run the non-writing `--check` preflight before restarting an existing watcher; inspect a bounded history dry-run only with separate operator approval. Use `--backlog-limit 0` to disable historical submissions, not as a substitute for the positive preflight.
 
 ## 2. Agent procedure and stop gates
