@@ -1623,16 +1623,20 @@ def _remember_turn_state(kwargs, user_message, *, scope_resolution=None, expecte
             return {"scope_error": "client command validation in progress"}
         resolution = _bind_session_scope_locked(kwargs, scope_resolution, expected_binding=expected_binding)
         _turn_states.pop(key, None)
+        # A profile fallback is read-only when routing is configured. Capture
+        # write authority here; the idle worker may serve a different profile.
+        write_scope = None
+        if not resolution.get("error"):
+            if resolution.get("scoped"):
+                write_scope = "scoped"
+            elif not resolution.get("resolver_abstained") and not _scope_map_configured():
+                write_scope = "single_vault"
         state = {
             "created_at": now,
             "user_message": user_message,
             "vault_id": resolution.get("vault_id"),
             "vault_resolved": not resolution.get("error"),
-            # Capture the decision before the originating profile goes away.
-            # An unbound profile default can still be used for ordinary reads.
-            "missing_write_scope": not resolution.get("scoped") and (
-                resolution.get("resolver_abstained", False) or _scope_map_configured()
-            ),
+            "write_scope": write_scope,
             "scope_key": resolution.get("scope_key"),
             "scope_error": resolution.get("error"),
             "command_client_id": resolution.get("command_client_id"),
@@ -1723,7 +1727,7 @@ def _persist_turns_locked(session_id):
 
 
 def _remember_session_turn(session_id, user_message, assistant_text,
-                           vault_id=None, context_only=False, *, vault_resolved=False,
+                           vault_id=None, context_only=False, *, write_scope="scoped",
                            expected_binding=None):
     """Append one safe turn and its resolved vault to the session buffer.
 
@@ -1749,12 +1753,9 @@ def _remember_session_turn(session_id, user_message, assistant_text,
             "user": (user_message or "")[:_SESSION_TURN_USER_MAX_CHARS],
             "assistant": (assistant_text or "")[:_SESSION_TURN_ASSISTANT_MAX_CHARS],
             "vault_id": vault_id,
+            "write_scope": write_scope,
             "context_only": bool(context_only),
         }
-        # A successfully resolved *absence* of an override is different from
-        # a legacy turn with unknown provenance. Preserve it across restarts.
-        if vault_id is None and vault_resolved:
-            entry["resolved_default"] = True
         pending = _unsaved_turns.setdefault(session_id, [])
         pending.append(entry)
         del pending[:-200]
@@ -1856,20 +1857,18 @@ def _flush_session_synthesis(session_id, final=True, wait=False, on_success=None
                 _session_finalize_requested.discard(session_id)
             return
         synthesis_vault_id = next(iter(scopes))
-        if not _scope_text(synthesis_vault_id):
-            if synthesis_vault_id is not None or not all(t.get("resolved_default") is True for t in buf):
-                logger.warning("[bdh-bridge] unresolved legacy scope — session retained, not sent")
-                return
-            # Restored single-vault epochs can predate scoped routing. Never
-            # reinterpret them using the current default or a later binding.
-            try:
-                scoped = _scope_map_configured() or _profile_scoped_vault_resolver_spec() is not None
-            except Exception:
-                logger.warning("[bdh-bridge] routing configuration unavailable — synthesis skipped")
-                return
-            if scoped:
-                logger.warning("[bdh-bridge] missing vault scope — synthesis skipped")
-                return
+        # A legacy resolved_default flag or named vault alone cannot distinguish
+        # a legitimate destination from fallback after resolver abstention.
+        # Never consult the lifecycle caller's profile to make that decision.
+        valid_id = _scope_text(synthesis_vault_id) is not None
+        allow_default = not _scope_map_configured() and (valid_id or synthesis_vault_id is None)
+        if not all(
+            (turn.get("write_scope") == "scoped" and valid_id)
+            or (turn.get("write_scope") == "single_vault" and allow_default)
+            for turn in buf
+        ):
+            logger.warning("[bdh-bridge] missing vault scope — synthesis skipped; session retained")
+            return
 
         # Compact the transcript, keeping user questions and assistant answers.
         transcript, accepted_count, context_only_count = _build_session_transcript(buf)
@@ -2900,7 +2899,8 @@ def _on_post_api_request(**kwargs):
         session_id = kwargs.get("session_id")
         captured_vault_id = turn_state.get("vault_id")
         vault_resolved = turn_state.get("vault_resolved", False)
-        if turn_state.get("missing_write_scope"):
+        write_scope = turn_state.get("write_scope")
+        if write_scope is None:
             logger.warning("[bdh-bridge] missing vault scope — write and synthesis buffering skipped")
             return
         if store_candidate is False:
@@ -2911,7 +2911,7 @@ def _on_post_api_request(**kwargs):
             # in-flight assistant_response writes.
             _remember_session_turn(
                 session_id, user_message, text, captured_vault_id,
-                context_only=True, vault_resolved=vault_resolved,
+                context_only=True, write_scope=write_scope,
                 expected_binding=turn_state.get("command_binding"),
             )
             logger.info("[bdh-bridge] write skipped — store_candidate=false; retained as context_only")
@@ -2947,7 +2947,7 @@ def _on_post_api_request(**kwargs):
                 vault_id=captured_vault_id, vault_resolved=vault_resolved,
                 on_success=lambda: _remember_session_turn(
                     session_id, user_message, text, captured_vault_id,
-                    vault_resolved=vault_resolved,
+                    write_scope=write_scope,
                 ),
                 on_complete=(
                     lambda: _session_write_complete(session_id)

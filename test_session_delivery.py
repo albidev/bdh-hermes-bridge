@@ -42,10 +42,47 @@ def test_idle_after_profile_scope_exit_keeps_resolved_server_default(store, monk
         raise RuntimeError("no active profile")
     sent = []
     monkeypatch.setattr(bridge, "_profile_scoped_vault_id", no_scope)
+    monkeypatch.setattr(bridge, "_profile_scoped_vault_resolver_spec", lambda: "other:resolve")
+    bridge._session_buffers.clear()
+    bridge._session_buffers.update(store.all_sessions())
     monkeypatch.setattr(bridge, "_bdh_request", lambda endpoint, data, **kw: sent.append(data))
     bridge._flush_session_synthesis("s", final=False, wait=True)
     assert len(sent) == 1 and "vault_id" not in sent[0]
     assert sent[0]["source"] == "session_synthesis"
+
+
+@pytest.mark.parametrize("vault_id", [None, "core"])
+@pytest.mark.parametrize("mapped", [False, True])
+def test_scoped_synthesis_does_not_guess_legacy_provenance(store, monkeypatch, vault_id, mapped):
+    old = {"user": "legacy", "assistant": "text", "vault_id": vault_id}
+    if vault_id is None:
+        old["resolved_default"] = True  # Also emitted on resolver abstention before upgrade.
+    if mapped:
+        monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_JSON", '{"client:a":"vault-a"}')
+    store.append("s", old)
+    bridge._session_buffers.update(store.all_sessions())
+    sent = []
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda **kw: sent.append(kw))
+    bridge._flush_session_synthesis("s", final=False)
+    assert not sent and not _pending(store)
+    assert store.snapshot("s") == [old]
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_scoped_synthesis_named_fallback_and_same_explicit_vault(store, monkeypatch, mapped):
+    monkeypatch.setattr(bridge, "_profile_scoped_vault_id", lambda: "core")
+    for fields in ({}, {"vault_id": "core"}):
+        bridge._remember_turn_state({"session_id": "s", **fields}, "question")
+        bridge._update_turn_state({"session_id": "s"}, "", False, False)
+        bridge._on_post_api_request(session_id="s", finish_reason="stop",
+                                    assistant_message=SimpleNamespace(content="answer"))
+    assert [t["write_scope"] for t in store.snapshot("s")] == ["single_vault", "scoped"]
+    if mapped:
+        monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_JSON", '{"client:a":"vault-a"}')
+    sent = []
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda **kw: sent.append(kw["vault_id"]))
+    bridge._flush_session_synthesis("s", final=False)
+    assert sent == ([] if mapped else ["core"])
 
 
 def test_legacy_unresolved_turn_never_borrows_a_worker_profile(store, monkeypatch):
@@ -188,7 +225,8 @@ def test_changed_epoch_reloads_snapshot_for_next_flush(store, monkeypatch):
     calls = []
     monkeypatch.setattr(bridge, "_bdh_query_async", lambda **kw: calls.append(kw))
     _turn()
-    store.append("s", {"user": "concurrent", "assistant": "text", "vault_id": "core"})
+    store.append("s", {"user": "concurrent", "assistant": "text", "vault_id": "core",
+                       "write_scope": "scoped"})
     bridge._flush_session_synthesis("s", final=False)
     assert not calls
     bridge._flush_session_synthesis("s", final=False)
@@ -226,7 +264,8 @@ def test_finalize_short_snapshot_reloads_if_disk_has_reached_floor(store, monkey
     calls = []
     monkeypatch.setattr(bridge, "_bdh_query_async", lambda **kw: calls.append(kw))
     _turn()
-    store.append("s", {"user": "concurrent", "assistant": "text", "vault_id": "core"})
+    store.append("s", {"user": "concurrent", "assistant": "text", "vault_id": "core",
+                       "write_scope": "scoped"})
     bridge._flush_session_synthesis("s", final=True)
     bridge._flush_session_synthesis("s", final=True)
     assert len(calls) == 1 and "concurrent" in calls[0]["user_prompt"]

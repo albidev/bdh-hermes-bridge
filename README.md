@@ -195,8 +195,10 @@ resolved scope or a matching session binding. Ordinary reads can still use
 the profile default, but that fallback alone does not authorize an assistant
 write or a synthesis turn (including context-only turns). The bridge logs
 `missing vault scope` and skips the write. Idle and final flushes also reject
-restored default-only buffers in scoped mode. With neither a map nor a
-resolver, single-vault deployments keep their existing fallback behavior.
+buffers without proof of write authority. With neither a map nor a resolver,
+single-vault deployments keep their fallback behavior for new turns. Before
+upgrading, [reconcile older buffers](docs/session-synthesis.md#durable-delivery-and-profile-scope)
+that lack this provenance.
 
 ### Explicit client command selector
 

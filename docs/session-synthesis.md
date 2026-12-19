@@ -137,7 +137,9 @@ The semantic overlay in `vault_router.py` is **retrieval-only**. It can select a
 
 ## Durable delivery and profile scope
 
-A successful turn-level resolution with no override means **use the Harness default**, not “ask the idle thread for its current profile”. This decision is persisted as `resolved_default` on those turns. A missing value on a legacy unscoped turn is not proof; do not infer a vault or send it under a different profile.
+The bridge records `write_scope` with each turn. `scoped` requires a concrete vault from hook resolution, session binding or the standalone watcher's policy. Only `single_vault` (no map or resolver at capture) permits fallback to the profile or Harness default. A process-wide scope map also vetoes single-vault flushes. The idle worker never borrows its current profile's resolver to authorize an epoch.
+
+**Upgrade:** reconcile active buffers before switching writers. Older entries lack `write_scope`: neither `resolved_default` nor a named vault proves whether routing fell back after resolver abstention. Epochs with missing or inconsistent provenance are retained without dispatch for manual reconciliation. Do not assign scope from transcript text.
 
 When the durable buffer is active, dispatch moves the exact active epoch into `pending` in the same locked file, keyed by an opaque attempt token. Only that token is removed on confirmation, even if a newer epoch has started. A worker launch failure, timeout, unreadable audit, invalid receipt or staging error leaves the claim available for manual reconciliation. Pending entries are not active turns and are not automatically reposted on startup. They contain private transcript text: protect the file, back it up before migration and stop old writers before upgrading. Older versions do not preserve `pending` on rewrite.
 
