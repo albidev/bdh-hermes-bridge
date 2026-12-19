@@ -3986,6 +3986,20 @@ def test_explicit_client_command_routes_and_strips_selector_from_bdh_state(
     assert state["user_message"] == "How does this project architecture work?"
 
 
+def test_rewrite_context_strips_selector_from_prior_user_turns():
+    context = bridge._extract_context(
+        [
+            {"role": "user", "content": "client:client-a Explain the Storeden flow."},
+            {"role": "assistant", "content": "It synchronizes orders."},
+        ],
+        exclude_message="current user message",
+    )
+
+    assert "client:client-a" not in context
+    assert "Explain the Storeden flow." in context
+    assert "It synchronizes orders." in context
+
+
 def test_unknown_client_command_fails_before_any_bdh_request(monkeypatch, caplog):
     _set_scope_map(monkeypatch, {})
     resolver_calls = []

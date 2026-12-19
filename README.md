@@ -199,7 +199,8 @@ client:client-a What does the Storeden integration do?
 ```
 
 The selector is recognized only at the beginning of the message (after
-whitespace), with an ID consisting of letters/digits plus `.`, `_`, or `-`.
+whitespace), with an ID that starts with an ASCII letter/digit and continues
+with letters/digits, `.`, `_`, or `-`.
 Repeated leading selectors are accepted only when they name the same client;
 malformed, empty, conflicting, or unmapped selectors fail closed. The selector
 uses the existing scope map (`client:client-a` → a BDH vault ID), not the

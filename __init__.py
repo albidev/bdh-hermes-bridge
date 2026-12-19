@@ -2291,6 +2291,10 @@ def _extract_context(conversation_history, n=_CONTEXT_MESSAGES_N,
             )
         elif not isinstance(content, str):
             content = str(content)
+        if role == "user":
+            command_present, _client_id, command_body, _command_error = _parse_client_command(content)
+            if command_present:
+                content = command_body
         if not content.strip() or (
             exclude_message and content.strip() == exclude_message.strip()
         ):
