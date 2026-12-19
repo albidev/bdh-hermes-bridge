@@ -1277,7 +1277,7 @@ def _bind_session_scope(kwargs, resolution):
                 resolution.get("resolver_abstained")
             ):
                 explicit, identity = _scope_candidates(kwargs)
-                if existing.get("scope_key") == "resolver":
+                if existing.get("resolver_binding") is not None:
                     matches = _resolver_binding_matches(
                         existing, resolution.get("resolver_binding")
                     )
@@ -1318,10 +1318,15 @@ def _bind_session_scope(kwargs, resolution):
         if resolution.get("error"):
             return resolution
         if resolution.get("scoped"):
+            binding_context = resolution.get("resolver_binding")
+            if binding_context is None:
+                binding_context = _vault_resolver_binding_context(
+                    _vault_resolver_input(kwargs)
+                )
             _session_scope_bindings[session_id] = {
                 "vault_id": resolution.get("vault_id"),
                 "scope_key": resolution.get("scope_key"),
-                "resolver_binding": resolution.get("resolver_binding"),
+                "resolver_binding": binding_context,
             }
     return resolution
 

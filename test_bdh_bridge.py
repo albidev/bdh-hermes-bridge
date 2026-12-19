@@ -3370,6 +3370,30 @@ def test_bound_resolver_scope_reuses_same_gateway_identity_on_abstention(monkeyp
     assert [request["vault_id"] for request in requests] == ["client-a", "client-a"]
 
 
+@pytest.mark.parametrize("first_scope", [{"vault_id": "client-a"}, {"project_id": "acme"}])
+def test_resolver_abstention_reuses_matching_static_binding(monkeypatch, first_scope):
+    _set_scope_map(monkeypatch, {"project:acme": "client-a"})
+    monkeypatch.setenv("BDH_VAULT_ID", "core")
+    _set_vault_resolver(monkeypatch, lambda _context: None)
+    requests = []
+    monkeypatch.setattr(
+        bridge,
+        "_bdh_query_sync",
+        lambda *args, **kwargs: requests.append(kwargs) or {"response": ""},
+    )
+    common = {
+        "session_id": "resolver-static-binding",
+        "platform": "discord",
+        "sender_id": "user-1",
+        "user_message": "Explain the architecture choices for this project in detail.",
+    }
+
+    bridge._on_pre_llm_call(**common, turn_id=1, **first_scope)
+    bridge._on_pre_llm_call(**common, turn_id=2)
+
+    assert [request["vault_id"] for request in requests] == ["client-a", "client-a"]
+
+
 def test_resolver_abstention_does_not_reuse_binding_for_new_unmapped_scope(monkeypatch):
     _set_scope_map(monkeypatch, {})
     resolver_calls = []
