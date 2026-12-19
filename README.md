@@ -212,8 +212,9 @@ its metadata are rejected. An unregistered ID, an unavailable registry, or a
 registry error (even alongside a vault list) prevents the query. Registry IDs
 must match literally. On later turns, conflicting hook fields still block the
 request, even when the selector is omitted. Bound follow-ups recheck the
-static mapping without consulting the pluggable resolver. A changed or
-missing mapping blocks the turn. Supply map fields as strings. Stable IDs
+static mapping and the live registry on every turn without consulting the
+pluggable resolver. A changed or missing mapping, registry failure or removed
+vault blocks the turn. Supply map fields as unpadded strings. Stable IDs
 such as `parent_session_id` and `sender_id` must match the binding exactly
 when supplied, whether in hook fields or metadata.
 

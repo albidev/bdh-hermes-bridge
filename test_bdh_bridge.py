@@ -4240,7 +4240,7 @@ def test_client_command_session_reuses_scope_when_selector_is_omitted(monkeypatc
 
     assert resolver_calls == []
     assert [read["vault_id"] for read in reads] == ["vault-a", "vault-a"]
-    assert [endpoint for endpoint, _, _ in requests] == ["/api/vaults"]
+    assert [endpoint for endpoint, _, _ in requests] == ["/api/vaults", "/api/vaults"]
     writes = []
     monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw))
     bridge._on_post_api_request(**common, turn_id=2, finish_reason="stop",
@@ -4248,7 +4248,27 @@ def test_client_command_session_reuses_scope_when_selector_is_omitted(monkeypatc
     assert [write["vault_id"] for write in writes] == ["vault-a"]
 
 
+@pytest.mark.parametrize("response", [{"vaults": [{"id": "core"}]},
+                                      {"error": "failed", "vaults": [{"id": "vault-a"}]}])
+def test_client_command_followup_revalidates_registry(monkeypatch, response):
+    _set_scope_map(monkeypatch, {"client:a": "vault-a"})
+    requests = []
+    _set_registry_request(monkeypatch, ["vault-a"], requests)
+    sid = "registry-change"
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message="client:a Explain the queue implementation?")
+    assert [endpoint for endpoint, _, _ in requests] == ["/api/vaults", "/api/query"]
+    requests.clear()
+    monkeypatch.setattr(bridge, "_bdh_request", lambda endpoint, *a, **kw: requests.append(endpoint) or response)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: requests.append("write"))
+    bridge._on_pre_llm_call(session_id=sid, turn_id=2, user_message="How should we handle retries?")
+    bridge._on_post_api_request(session_id=sid, turn_id=2, finish_reason="stop",
+                                assistant_message=type("Message", (), {"content": "answer"})())
+    assert requests == ["/api/vaults"]
+    assert sid not in bridge._session_buffers
+
+
 @pytest.mark.parametrize("case", ["restart", "restart-blocks", "reset-during-resolution",
+                                  "parent-padding", "parent-shadow", "sender-padding",
                                   "removed", "remapped", "parent_session", "parent-changed",
                                   "parent-case", "parent-int", "parent-metadata", "sender-case",
                                   "sender", "vault", "client", "metadata-only"])
@@ -4283,6 +4303,12 @@ def test_client_command_followup_refuses_untrusted_scope(monkeypatch, case):
         monkeypatch.setenv("BDH_VAULT_SCOPE_MAP_JSON", json.dumps(mapping))
     elif case == "parent-changed":
         common["parent_session_id"] = "parent-2"
+    elif case == "parent-padding":
+        common["parent_session_id"] = " parent-1 "
+    elif case == "parent-shadow":
+        common["metadata"] = {"parent_session_id": " parent-1 "}
+    elif case == "sender-padding":
+        common["sender_id"] = "a "
     elif case == "parent-case":
         common["parent_session_id"] = "PARENT-1"
     elif case == "parent-int":
@@ -4351,7 +4377,7 @@ def test_later_conflicting_client_command_cannot_retarget_session(monkeypatch):
     )
 
     assert [read["vault_id"] for read in reads] == ["vault-a"]
-    assert [endpoint for endpoint, _, _ in requests] == ["/api/vaults", "/api/vaults"]
+    assert [endpoint for endpoint, _, _ in requests] == ["/api/vaults"]
 
 
 @pytest.mark.parametrize("field", ["client_id", "project_id", "workspace_id", "bdh_scope_id",

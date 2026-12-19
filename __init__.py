@@ -1295,7 +1295,8 @@ def _command_binding_context(kwargs, client_id, vault_id):
             if value is None:
                 continue
             if isinstance(value, str):
-                value = value.strip()
+                if value != value.strip():
+                    return None
                 if not value:
                     continue
                 # Only the client key is case-insensitive. Parent and sender
@@ -1374,12 +1375,14 @@ def _resolve_client_command_scope(kwargs, client_id, *, binding=None):
         )
 
     resolution = {**resolution, "command_client_id": client_id, "resolver_binding": context}
-    # A follow-up must still agree with the static map. Only a fresh command
-    # needs a registry lookup; _bind_session_scope rechecks binding identity.
+    # Reject known conflicts locally, then validate the live registry on
+    # every turn. _bind_session_scope rechecks after the unlocked request.
     if binding is not None:
-        if mapped_vault_id != binding["vault_id"]:
-            return scope_kwargs, _client_command_error("bound client mapping changed")
-        return scope_kwargs, resolution
+        with _bdh_state_lock:
+            if (_session_scope_bindings.get(str(kwargs.get("session_id"))) is not binding
+                    or mapped_vault_id != binding["vault_id"]
+                    or not _resolver_binding_matches(binding, context)):
+                return scope_kwargs, _client_command_error("bound client scope changed")
 
     registry_ids = _bdh_vault_registry_ids()
     if registry_ids is None:
@@ -2477,38 +2480,30 @@ def _on_pre_llm_call(**kwargs):
         )
         command_scope_resolution = None
         state_kwargs = kwargs
-        if command_present:
-            state_kwargs = dict(kwargs)
-            state_kwargs["_bdh_command_scope"] = True
-            if command_error:
-                command_scope_resolution = _client_command_error(command_error)
-            else:
-                state_kwargs, command_scope_resolution = _resolve_client_command_scope(
-                    kwargs, command_client_id
-                )
-            turn_state = _remember_turn_state(
-                state_kwargs, msg, scope_resolution=command_scope_resolution
+        sid = kwargs.get("session_id")
+        with _bdh_state_lock:
+            binding = _session_scope_bindings.get(str(sid)) if sid else None
+            expected = binding if binding and binding.get("command_client_id") else None
+        if not command_present and expected is not None:
+            command_client_id = expected["command_client_id"]
+        if command_error:
+            command_scope_resolution = _client_command_error(command_error)
+        elif command_client_id is not None:
+            state_kwargs, command_scope_resolution = _resolve_client_command_scope(
+                kwargs, command_client_id, binding=expected,
             )
         else:
             # A transcript can veto fallback after a restart, never authorize
             # a vault. Require a fresh selector when the live binding is lost.
             history = kwargs.get("conversation_history")
-            sid = kwargs.get("session_id")
-            with _bdh_state_lock:
-                binding = _session_scope_bindings.get(str(sid)) if sid else None
-                expected = binding if binding and binding.get("command_client_id") else None
-            if expected is not None:
-                _, command_scope_resolution = _resolve_client_command_scope(
-                    kwargs, expected["command_client_id"], binding=expected
-                )
-            elif isinstance(history, list) and any(
+            if isinstance(history, list) and any(
                 isinstance(row, dict) and row.get("role") == "user"
                 and client_command.unsafe_for_session_replay(row.get("content")) for row in history
             ):
                 command_scope_resolution = _client_command_error("missing live binding; repeat the client selector")
-            turn_state = _remember_turn_state(
-                kwargs, msg, scope_resolution=command_scope_resolution, expected_binding=expected
-            )
+        turn_state = _remember_turn_state(
+            state_kwargs, msg, scope_resolution=command_scope_resolution, expected_binding=expected
+        )
         if _is_bare_implementation_plan(msg):
             _update_turn_state(kwargs, "", False, False)
             logger.info("[bdh-bridge] query guard: automatic bare plan message skipped")
