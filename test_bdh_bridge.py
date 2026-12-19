@@ -4224,6 +4224,41 @@ def test_client_command_refuses_conflicting_post_scope(monkeypatch, fields):
     assert (sid, "1") not in bridge._turn_states
 
 
+@pytest.mark.parametrize("phase", ["rewrite", "answer", "context-only"])
+def test_client_command_revoked_during_hook_cannot_dispatch(monkeypatch, phase):
+    _enable_synth(monkeypatch, min_turns=1)
+    _set_scope_map(monkeypatch, {"client:a": "vault-a", "client:b": "vault-b"})
+    requests, writes = [], []
+    _set_registry_request(monkeypatch, ["vault-a", "vault-b"], requests)
+    monkeypatch.setattr(bridge, "_bdh_query_async", lambda *a, **kw: writes.append(kw["vault_id"]))
+    sid = f"revoked-{phase}"
+
+    def rebind():
+        bridge._on_session_reset(old_session_id=sid)
+        monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", False)
+        bridge._on_pre_llm_call(session_id=sid, turn_id=2, user_message="client:b Explain the queue implementation?")
+
+    def rewrite(msg, ctx):
+        if phase == "rewrite":
+            rebind()
+        return {"query": msg, "should_retrieve": phase == "rewrite", "store_candidate": phase != "context-only"}
+
+    class Answer:
+        @property
+        def content(self):
+            rebind()
+            return "The private answer."
+
+    monkeypatch.setattr(bridge, "_QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(bridge, "_rewrite_query", rewrite)
+    bridge._on_pre_llm_call(session_id=sid, turn_id=1, user_message="client:a Explain the queue implementation?")
+    if phase != "rewrite":
+        bridge._on_post_api_request(session_id=sid, turn_id=1, finish_reason="stop", assistant_message=Answer())
+    assert [body["vault_id"] for path, body, _ in requests if path == "/api/query"] == ["vault-b"]
+    assert not writes and not bridge._session_buffers.get(sid)
+    assert not bridge._session_pending_writes.get(sid)
+
+
 def test_client_command_late_post_cannot_write_after_rebinding(monkeypatch):
     _set_scope_map(monkeypatch, {"client:a": "vault-a", "client:b": "vault-b"})
     requests, writes = [], []
@@ -4261,6 +4296,8 @@ def test_client_command_drops_generated_selectors_from_all_query_fields(monkeypa
 
 @pytest.mark.parametrize("answer", [
     "> client:client-a answer",
+    [{"text": "> cli"}, {"text": "ent:client-a answer"}],
+    [{"text": "> client:cli"}, {"text": "ent-a"}, {"text": "answer"}],
     "answer", "client:client-a answer", [{"text": "client:client-a"}, {"text": "answer"}],
     [{"text": "cli"}, {"text": "ent:client-a"}, {"text": "answer"}],
     [{"text": "client:cli"}, {"text": "ent-a"}, {"text": "answer"}],

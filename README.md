@@ -224,6 +224,9 @@ For overlapping requests in one session, pass a distinct `turn_id` to both
 hooks for each request. Without it, the bridge has only one pending slot per
 session and the caller must serialize turns. Starting a new turn revokes the
 previous slot before reading the map or contacting the registry.
+The bridge checks the binding again after rewriting and before admitting
+a write. Reset or finalize invalidates pending turns, not requests already
+admitted for dispatch. Those finish against their original vault.
 
 Bindings are in memory. After a restart, repeat the selector before continuing.
 If the supplied user history contains a command but the binding is gone, the

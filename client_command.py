@@ -87,9 +87,9 @@ def clean_generated_text(text):
 
 
 def without_selector(parts, client_id=None):
-    """Join only split leading selectors, preserving normal body separators."""
+    """Rejoin split selector echoes, preserving normal body separators."""
     compact = "".join(parts)
-    if not has_client_prefix(compact):
+    if "client:" not in compact:
         return " ".join(parts)
     # Omit block separators inside a known selector, not after its ID. If
     # the ID is unknown, prefer the first boundary after at least one ID char.
@@ -99,20 +99,14 @@ def without_selector(parts, client_id=None):
     for part in parts:
         offset += len(part)
         boundaries.add(offset)
-    start = 0
-    while True:
-        while start < len(compact) and compact[start].isspace():
-            start += 1
-        if not compact.startswith(prefix, start):
-            break
-        first = start + len(prefix)
+    # Quotes and Markdown formatting can precede a split selector. Keep
+    # existing separators outside the token, even in a multi-line reply.
+    for match in re.finditer(prefix, compact):
+        first = match.end()
         end = first + len(client_id or "")
         if not client_id or compact[first:end].casefold() != client_id.casefold():
             end = first + 1
-        while end < len(compact) and end not in boundaries and not compact[end].isspace():
-            end += 1
-        boundaries.difference_update(range(start + 1, end))
-        start = end
+        boundaries.difference_update(range(match.start() + 1, end))
     rendered = []
     offset = 0
     for part in parts:

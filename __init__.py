@@ -1661,7 +1661,8 @@ def _persist_turns_locked(session_id):
 
 
 def _remember_session_turn(session_id, user_message, assistant_text,
-                           vault_id=None, context_only=False, *, vault_resolved=False):
+                           vault_id=None, context_only=False, *, vault_resolved=False,
+                           expected_binding=None):
     """Append one safe turn and its resolved vault to the session buffer.
 
     ``context_only=False`` means the turn was already written directly to BDH
@@ -1675,6 +1676,8 @@ def _remember_session_turn(session_id, user_message, assistant_text,
         return
     session_id = str(session_id)
     with _bdh_state_lock:
+        if expected_binding is not None and _session_scope_bindings.get(session_id) is not expected_binding:
+            return
         # A late callback from a write submitted after the lifecycle boundary
         # must not resurrect a session that was already drained.
         if session_id in _flushed_sessions:
@@ -2692,6 +2695,14 @@ def _on_pre_llm_call(**kwargs):
                 return None
 
         # ── BDH retrieval (read-only) ──────────────────────────────────
+        # A rewrite can outlive a session reset. Admit the read under the
+        # lock but never hold it over network I/O or inject a revoked result.
+        command_binding = (turn_state or {}).get("command_binding")
+        if command_binding is not None:
+            with _bdh_state_lock:
+                if (_session_scope_bindings.get(str(sid)) is not command_binding
+                        or _turn_states.get(state_key) is not turn_state):
+                    return None
         result = _bdh_query_sync(
             bdh_search_query,
             source="automatic_retrieval",
@@ -2703,6 +2714,11 @@ def _on_pre_llm_call(**kwargs):
         )
         context = _format_bdh_context(result) if _has_relevant_bdh_context(result) else ""
         if context:
+            if command_binding is not None:
+                with _bdh_state_lock:
+                    if (_session_scope_bindings.get(str(sid)) is not command_binding
+                            or _turn_states.get(state_key) is not turn_state):
+                        return None
             logger.info("[bdh-bridge] automatic retrieval: context injected")
             return {"context": context}
         logger.debug("[bdh-bridge] automatic retrieval: below relevance threshold")
@@ -2792,6 +2808,7 @@ def _on_post_api_request(**kwargs):
             _remember_session_turn(
                 session_id, user_message, text, captured_vault_id,
                 context_only=True, vault_resolved=vault_resolved,
+                expected_binding=turn_state.get("command_binding"),
             )
             logger.info("[bdh-bridge] write skipped — store_candidate=false; retained as context_only")
             return
@@ -2807,12 +2824,18 @@ def _on_post_api_request(**kwargs):
         # v0.7.0/#15: remember the turn only after a successful write, and
         # release the pending barrier on both success and failure.
         pending_registered = bool(session_id and _SESSION_SYNTH_ENABLED)
-        if pending_registered:
+        # Admission and pending-write registration are one decision. A
+        # reset after admission drains the write against its captured vault.
+        binding = turn_state.get("command_binding")
+        if pending_registered or binding is not None:
             with _bdh_state_lock:
                 session_id = str(session_id)
-                _session_pending_writes[session_id] = (
-                    _session_pending_writes.get(session_id, 0) + 1
-                )
+                if binding is not None and _session_scope_bindings.get(session_id) is not binding:
+                    return
+                if pending_registered:
+                    _session_pending_writes[session_id] = (
+                        _session_pending_writes.get(session_id, 0) + 1
+                    )
 
         try:
             _bdh_query_async(
